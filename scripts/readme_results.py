@@ -21,6 +21,8 @@ SPLITS = {"test": "held-out test", "final": "final slice (read once)"}
 ROWS = [
     ("float32", "open_book_ranked", "site default: retrieved facts + ranking prior"),
     ("int8", "open_book_ranked", "site default, **int8 weights** (what the browser runs)"),
+    ("float32", "open_book_reranked", "retrieved facts re-ranked by the model's own head + ranking prior"),
+    ("int8", "open_book_reranked", "re-ranked by the head, **int8 weights** (what the browser runs)"),
     ("float32", "open_book_retrieved", "retrieved facts only (no prior)"),
     ("float32", "open_book", "free generation, open-book"),
     ("float32", "closed_book", "free generation, closed-book (no facts in the prompt)"),
@@ -30,6 +32,29 @@ ROWS = [
 
 def pct(x) -> str:
     return "-" if x is None else f"{100 * x:.1f}"
+
+
+def rerank_line(setting: dict, training: dict, headline: dict) -> str:
+    """The re-ranking head: how it was trained, the setting, and what it did on held-out test questions."""
+    mode = ("trained jointly with the language model" if training.get("mode") == "joint"
+            else "a linear probe on the frozen network" if training.get("mode") == "probe" else "head")
+    chosen = "chosen on the validation questions" if setting.get("chosen_on") == "val" else "set by hand"
+    out = (f"Re-ranking head ({mode}): scores the first {setting.get('k')} retrieved facts, weight "
+           f"{setting.get('weight')}, retriever prior weight {setting.get('retriever_weight')} "
+           f"(`{setting.get('kind')}`), {chosen}.")
+    test = headline.get("test") or {}
+    if "gold_in_top1" in test:
+        out += (f" Held-out test: gold fact among the candidates {pct(test.get('candidates_hit'))}%, the retriever's "
+                f"first hit {pct(test.get('retriever_gold_in_top1'))}%, first after re-ranking "
+                f"{pct(test['gold_in_top1'])}%")
+        if test.get("oos_auc_max_score") is not None:
+            out += (f"; the best head score tells questions with a fact from those without at AUC "
+                    f"{test['oos_auc_max_score']:.3f}")
+        out += "."
+    teacher = training.get("teacher")
+    if teacher:
+        out += f" Negatives also came from a teacher (`{teacher.get('model')}`), which is not shipped."
+    return out
 
 
 def release_block(release: Path) -> str:
@@ -83,6 +108,10 @@ def release_block(release: Path) -> str:
                      f"2 for {pct(test['gold_in_top2'])}%, in the top 4 for {pct(test['gold_in_top4'])}%; exact match "
                      f"{pct(test.get('em_when_gold_retrieved'))}% when it was retrieved and "
                      f"{pct(test.get('em_when_gold_missed'))}% when it was not.")
+    rerank = (evaluation["float32"].get("decoding") or {}).get("rerank") or {}
+    if rerank:
+        reranked = headline["float32"].get("open_book_reranked", {})
+        lines.append(rerank_line(rerank, training.get("rerank") or {}, reranked))
     prior = (evaluation["float32"].get("decoding") or {}).get("prior") or {}
     if prior.get("weight"):
         lines.append(f"Ranking prior: `{prior['kind']}`, weight {prior['weight']}, chosen on the validation questions.")

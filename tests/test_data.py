@@ -348,3 +348,74 @@ def test_importance_weights_change_how_often_an_example_is_drawn(tok, dataset, r
     drawn = np.concatenate([sampler.batch(step)[0][:, 1] for step in range(300)])
     assert 0.4 < (drawn == 2).mean() < 0.6, "one example with half of the total weight is half of the rows"
     assert BatchSampler(heavy[1:], 16, 8, pad_id=0).weighted is False
+
+
+# ------------------------------------------------------------------------------- kind weights
+def test_kind_weights_parse_and_validate(tok, dataset):
+    from brasa.data import parse_kind_weights
+
+    assert parse_kind_weights("multi=2.2, oos=3") == {"multi": 2.2, "oos": 3.0}
+    assert parse_kind_weights("") == {}
+    for bad in ("trivia=2", "multi", "multi=abc", "multi=0", "multi=-1", "multi=nan", "multi=inf"):
+        with pytest.raises(ValueError):
+            parse_kind_weights(bad)
+    with pytest.raises(ValueError, match="unknown kind"):
+        build_examples(dataset, "train", tok, None, DataConfig(variants=1, kind_weights={"nope": 2.0}), 384)
+    with pytest.raises(ValueError, match="positive"):
+        build_examples(dataset, "train", tok, None, DataConfig(variants=1, kind_weights={"oos": 0.0}), 384)
+
+
+def test_kind_weights_multiply_the_importance_weight(tok, dataset):
+    by_record = {r.id: r for r in dataset.split("train")}
+    base, _ = build_examples(dataset, "train", tok, None, DataConfig(variants=1, importance_power=1.0), 384)
+    cfg = DataConfig(variants=1, importance_power=1.0, kind_weights={"multi": 2.0, "oos": 3.0})
+    weighted, _ = build_examples(dataset, "train", tok, None, cfg, 384)
+    factor = {"multi": 2.0, "oos": 3.0}
+    seen = set()
+    for a, b in zip(base, weighted, strict=True):
+        kind = by_record[a.record].kind
+        seen.add(kind)
+        assert b.weight == pytest.approx(a.weight * factor.get(kind, 1.0))
+    assert {"multi", "oos"} <= seen
+    plain, _ = build_examples(dataset, "train", tok, None, DataConfig(variants=1), 384)
+    assert all(e.weight == 1.0 for e in plain), "no kind weights, no importance power: the unweighted path"
+    ones, _ = build_examples(dataset, "train", tok, None, DataConfig(variants=1, kind_weights={"multi": 1.0}), 384)
+    assert not BatchSampler(ones, 384, 4096, 0).weighted
+
+
+def test_kind_weights_restore_the_share_of_a_kind_across_length_buckets():
+    """Examples of different lengths fall into different buckets; the share of a kind over many batches must
+    still be its weight-adjusted share, which is only so if the bucket mass counts the weights."""
+    rng = random.Random(0)
+
+    def make(kind, n_tokens, weight):
+        ex = Example([1] + [2] * (n_tokens - 1), 1, weight=weight)
+        ex.record = kind
+        return ex
+
+    # 'rare' examples are short, 'common' ones are long (and some short): their buckets differ in width
+    examples = ([make("rare", 20, 4.0) for _ in range(20)] + [make("common", 20, 1.0) for _ in range(180)]
+                + [make("common", 100, 1.0) for _ in range(300)])
+    for ex in examples:
+        ex.ids[1] = 3 if ex.record == "rare" else 4
+    rng.shuffle(examples)
+    sampler = BatchSampler(examples, 128, 512, pad_id=0, seed=1)
+    assert sampler.weighted and len(sampler.buckets) == 2
+    drawn = np.concatenate([sampler.batch(step)[0][:, 1] for step in range(4000)])
+    expected = 20 * 4.0 / (20 * 4.0 + 480)  # weight-adjusted share of 'rare' = 80 / 560
+    assert (drawn == 3).mean() == pytest.approx(expected, abs=0.01)
+
+
+def test_sampling_is_unchanged_without_kind_weights(tok, dataset):
+    """The unweighted path draws exactly the batches it drew before kind weights existed."""
+    plain, _ = build_examples(dataset, "train", tok, None, DataConfig(variants=2), 384)
+    empty, _ = build_examples(dataset, "train", tok, None, DataConfig(variants=2, kind_weights={}), 384)
+    ones, _ = build_examples(dataset, "train", tok, None, DataConfig(variants=2, kind_weights={"oos": 1.0}), 384)
+    pad = tok.special_ids["<|pad|>"]
+    reference = BatchSampler(plain, 384, 2048, pad, seed=7)
+    for other in (empty, ones):
+        sampler = BatchSampler(other, 384, 2048, pad, seed=7)
+        assert not sampler.weighted
+        for step in range(30):
+            for a, b in zip(reference.batch(step), sampler.batch(step), strict=True):
+                assert a is None and b is None or np.array_equal(a, b)

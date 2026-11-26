@@ -224,3 +224,60 @@ def test_from_index_gives_the_retrieved_facts_their_priors(tok, retriever):
         state = trie.advance(state, t)
     assert trie.bias(state) == [-1.0], "a fixed answer ends with its own prior"
     assert not AnswerTrie.from_index(retriever.index, tok, only={h.id for h in hits}).has_prior
+
+
+# --------------------------------------------------------------------------------------- reranked selection
+def _hits(n: int):
+    from brasa.retrieval import Hit
+
+    return [Hit(f"f{i}", "pt", 10.0 - 2.0 * i, f"text {i}", "t", i) for i in range(n)]
+
+
+@pytest.mark.parametrize("kind", ["rank", "score"])
+def test_rerank_select_without_a_weight_is_the_retrievers_ranking(kind):
+    from brasa.constrain import rerank_select
+
+    hits = _hits(4)
+    shown, priors = rerank_select(hits, [0.3, -1.0, 7.0, 0.0], k=4, weight=0.0, retriever_weight=3.0, kind=kind,
+                                  max_facts=4)
+    assert shown == hits, "the scores do not matter at weight 0"
+    assert priors == ranking_priors(hits, 3.0, kind)
+    shown, priors = rerank_select(hits, [1.0] * 4, k=4, weight=0.0, retriever_weight=0.0, kind=kind, max_facts=4)
+    assert shown == hits and priors == {}, "both weights 0: the model alone decides"
+
+
+def test_a_large_weight_orders_the_facts_by_score_and_priors_are_relative_to_the_top():
+    from brasa.constrain import rerank_select
+
+    hits = _hits(4)
+    scores = [0.0, 1.0, 3.0, 2.0]
+    shown, priors = rerank_select(hits, scores, k=4, weight=1000.0, retriever_weight=1.0, kind="rank", max_facts=4)
+    assert [h.id for h in shown] == ["f2", "f3", "f1", "f0"]
+    base = ranking_priors(hits, 1.0, "rank")
+    c = {h.id: base[h.id] + 1000.0 * (s - 3.0) for h, s in zip(hits, scores, strict=True)}
+    assert priors == {i: c[i] - c["f2"] for i in c} and priors["f2"] == 0.0
+    assert all(priors[a.id] >= priors[b.id] for a, b in zip(shown, shown[1:], strict=False)), "best first"
+
+    only_rr, p = rerank_select(hits, scores, k=4, weight=2.0, retriever_weight=0.0, kind="score", max_facts=2)
+    assert [h.id for h in only_rr] == ["f2", "f3"] and p == {"f2": 0.0, "f3": -2.0}
+
+    tie, _ = rerank_select(hits, [1.0, 1.0, 1.0, 1.0], k=4, weight=5.0, retriever_weight=0.0, kind="rank",
+                           max_facts=3)
+    assert [h.id for h in tie] == ["f0", "f1", "f2"], "ties go to the retriever's order"
+
+
+def test_rerank_select_looks_at_k_candidates_and_shows_max_facts():
+    from brasa.constrain import rerank_select
+
+    hits = _hits(8)
+    scores = [0.0, 0.0, 0.0, 0.0, 9.0, 0.0, 0.0, 8.0]
+    shown, priors = rerank_select(hits, scores, k=8, weight=1.0, retriever_weight=0.5, kind="rank", max_facts=4)
+    assert len(shown) == 4 and len(priors) == 4 and shown[0].id == "f4"
+    assert {h.id for h in shown} == set(priors)
+    small, _ = rerank_select(hits, scores[:4], k=4, weight=1.0, retriever_weight=0.5, kind="rank", max_facts=4)
+    assert [h.id for h in small] == ["f0", "f1", "f2", "f3"], "only the first k are candidates"
+    with pytest.raises(ValueError, match="scores for"):
+        rerank_select(hits, scores, k=4, weight=1.0, retriever_weight=0.5, kind="rank", max_facts=4)
+    assert rerank_select([], [], k=4, weight=1.0, retriever_weight=0.5, kind="rank", max_facts=4) == ([], {})
+    short, _ = rerank_select(hits[:2], scores[:2], k=8, weight=1.0, retriever_weight=0.5, kind="rank", max_facts=4)
+    assert len(short) == 2, "fewer hits than k"

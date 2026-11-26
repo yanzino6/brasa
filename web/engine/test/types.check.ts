@@ -2,10 +2,10 @@
 // This file is never executed. It uses the public API the way a page would.
 import {
   AnswerTrie, BrasaClient, Engine, Retriever, Session, Tokenizer, buildPrompt, chooseAllowed, filterLogits, rankingPriors,
-  seededRandom, topTokens,
+  rerankPrefix, rerankScore, rerankSelect, rerankSuffix, seededRandom, topTokens,
 } from '../index.js';
 import type {
-  AttentionSnapshot, DecodingConstraint, DecodingPrior, DoneMessage, GenerationStep, Hit, ModelInfo, RetrievalIndex, TokenMessage,
+  AttentionSnapshot, DecodingConstraint, DecodingPrior, DoneMessage, GenerationStep, Hit, ModelInfo, RerankReport, RetrievalIndex, TokenMessage,
   TokenizerSpec, WorkerRequest, WorkerResponse,
 } from '../index.js';
 
@@ -48,6 +48,17 @@ export async function page(modelBytes: ArrayBuffer, wasmBytes: ArrayBuffer, inde
   const fused: Hit[] = retriever.search('onde ele mora', 4, null, vector);
   const weight: number = (index.dense?.weight ?? 0) + (retriever.dense?.dim ?? 0) + fused.length;
   void weight;
+  // the learned reranker: the candidates share a prefix, the head scores each pooled state, the fusion picks the facts
+  const rerank = retriever.rerank;
+  if (rerank) {
+    const section = index.rerank!;
+    const candidates: Hit[] = retriever.search('onde ele mora', Math.max(rerank.k, 4), null, vector);
+    const vectors: Float32Array[] = engine.embedMany(rerankPrefix(tok, 'onde ele mora', rerank), candidates.map((h) => rerankSuffix(tok, h.text, section)), rerank.pooling);
+    const scores: number[] = vectors.map((v) => rerankScore(v, rerank));
+    const { shown, priors } = rerankSelect(candidates, scores, { k: rerank.k, weight: rerank.decoding.weight, retrieverWeight: rerank.decoding.retriever_weight, kind: rerank.decoding.kind, maxFacts: 3 });
+    const fused: Map<string, number> = priors;
+    void [shown[0]?.text, fused];
+  }
   const curated = engine.generate(ids, { constraint: trie, maxNewTokens: engine.prompt?.answer_reserve });
   const forced: number = [...engine.stream(ids, { constraint: trie })].filter((s) => s.choices === 1).length;
   const pick: number = chooseAllowed(engine.logits, trie.allowed(trie.start()), { temperature: 0 });
@@ -71,6 +82,17 @@ export async function withWorker(worker: Worker) {
   void trusting;
   void client.ask('Onde ele mora?', { prior: false });
   void client.ask('Onde ele mora?', { prior: 4 });
+  // the learned reranker: on by default when the index has one, switched or tuned per question
+  const rerankOf = info.rerank ? `${info.rerank.k} candidates, weight ${info.rerank.weight}, retriever ${info.rerank.retrieverWeight}` : 'none';
+  void client.ask('Onde ele mora?', { rerank: false });
+  void client.ask('Onde ele mora?', { rerank: 8 });
+  const tuned = client.ask('Onde ele mora?', { rerank: { k: 8, weight: 2, retriever_weight: 0, kind: 'rank' } }, {
+    onContext: (c) => {
+      const report: RerankReport | undefined = c.rerank;
+      console.log(rerankOf, report?.scores, report?.candidates, c.hits.map((h) => [h.id, h.rerankScore, h.retrieverRank]));
+    },
+  });
+  void (await tuned.done).stats.rerankMs;
   const free = client.ask('Onde ele mora?', { constrain: false, lang: 'pt', dense: false }, {
     onContext: (c) => console.log(c.retriever === 'bm25+dense' ? 'ranked by the model too' : 'lexical'),
     onToken: (t) => console.log(t.choices ?? 'free'),

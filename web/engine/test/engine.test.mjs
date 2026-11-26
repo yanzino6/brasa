@@ -290,3 +290,34 @@ test('embed reads the model as an encoder and leaves the context empty', async (
   assert.throws(() => engine.embed([1, 2], 'max'), /unknown pooling/);
   assert.throws(() => engine.embed(new Array(engine.contextLength + 1).fill(1)), /exceeds the context length/);
 });
+
+test('embedMany equals embed of the whole sequence bit for bit, on both kernels', async () => {
+  const prefix = [5, 9, 12, 7], suffixes = [[20, 21, 22], [30], [40, 41, 42, 43, 44, 45]];
+  for (const opts of [{}, { wasm: wasmBytes() }]) {
+    const engine = await make(opts);
+    const before = engine.generate(prompt, { maxNewTokens: 12 }).tokens;
+    for (const pooling of ['mean', 'last']) {
+      const many = engine.embedMany(prefix, suffixes, pooling);
+      assert.equal(many.length, suffixes.length);
+      suffixes.forEach((suffix, i) => {
+        const whole = engine.embed([...prefix, ...suffix], pooling);
+        assert.equal(many[i].length, engine.config.d_model);
+        for (let j = 0; j < whole.length; j++) assert.ok(many[i][j] === whole[j], `${engine.kernelName} ${pooling} suffix ${i} value ${j}`);
+      });
+      assert.equal(engine.position, 0, 'the context is left empty');
+    }
+    assert.deepEqual(Array.from(engine.embedMany(prefix, [suffixes[0]])[0]), Array.from(engine.embed([...prefix, ...suffixes[0]], 'last')), "'last' is the default");
+    assert.deepEqual(engine.embedMany(prefix, []), []);
+    assert.deepEqual(engine.generate(prompt, { maxNewTokens: 12 }).tokens, before, 'generation is unaffected');
+  }
+});
+
+test('embedMany rejects an empty prefix or suffix, a sequence that is too long and an unknown pooling', async () => {
+  const engine = await make();
+  assert.throws(() => engine.embedMany([], [[1]]), /nothing to embed/);
+  assert.throws(() => engine.embedMany([1], [[2], []]), /nothing to embed/);
+  assert.throws(() => engine.embedMany([1, 2], [[3]], 'max'), /unknown pooling/);
+  const long = new Array(engine.contextLength - 1).fill(1);
+  assert.throws(() => engine.embedMany(long, [[2, 3]]), /exceeds the context length/);
+  assert.equal(engine.embedMany(long, [[2]]).length, 1, 'exactly the context length fits');
+});

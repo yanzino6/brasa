@@ -58,6 +58,33 @@ def ranking_priors(hits, weight: float, kind: str = "rank") -> dict[str, float]:
     return {h.id: -weight * i for i, h in enumerate(hits)}
 
 
+def rerank_select(hits, scores, *, k: int, weight: float, retriever_weight: float, kind: str,
+                  max_facts: int) -> tuple[list, dict[str, float]]:
+    """Fuse a cross-encoder score into the ranking: (the facts to show, their priors in nats).
+
+    cand = hits[:k], scores[i] = s(question, cand[i]). Every candidate gets
+        c_i = ranking_priors(cand, retriever_weight, kind)[id] + weight * (s_i - max s)
+    (in this order, in Python floats: web/engine/retrieval.js rerankSelect does the same operations).
+    The best `max_facts` by c are shown, in that order, ties going to the retriever's order, and the prior
+    of a shown fact is c_i - c of the first shown one, so the top fact has 0 as against the fixed answers.
+    With weight 0 and k = max_facts this is exactly the retriever's ranking and ranking_priors; with both
+    weights 0 the priors are {} (the model alone decides)."""
+    cand = list(hits[:k])
+    if len(scores) != len(cand):
+        raise ValueError(f"{len(scores)} scores for {len(cand)} candidates")
+    if not cand:
+        return [], {}
+    base = ranking_priors(cand, retriever_weight, kind)
+    smax = max(scores)
+    c = [base.get(h.id, 0.0) + weight * (s - smax) for h, s in zip(cand, scores, strict=True)]
+    order = sorted(range(len(cand)), key=lambda i: (-c[i], i))[: max(1, max_facts)]
+    shown = [cand[i] for i in order]
+    if not weight and not retriever_weight:
+        return shown, {}
+    top = c[order[0]]
+    return shown, {cand[i].id: c[i] - top for i in order}
+
+
 def continuation_ids(tok, text: str) -> list[int]:
     """Token ids of `text` when it follows another sentence after one space.
 

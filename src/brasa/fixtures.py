@@ -6,7 +6,8 @@ trained on. This module records the Python answers; web/engine/tools/parity.mjs 
 through the JavaScript ports and compares.
 
     parity.json = {"tokenizer": [...], "features": [...], "retrieval": [...], "prompt": [...], "trie": [...],
-                   "dense": [...]}      (the last one only for an index that carries fact vectors)
+                   "dense": [...], "rerank": [...]}   (the last two only for an index that carries fact vectors,
+                                                       and a re-ranking head)
 
 It is written into every export directory (export.py) and into tests/fixtures/tiny (scripts/make_fixtures.py).
 """
@@ -14,9 +15,9 @@ It is written into every export directory (export.py) and into tests/fixtures/ti
 from __future__ import annotations
 
 from .config import PromptConfig
-from .constrain import AnswerTrie
+from .constrain import AnswerTrie, rerank_select
 from .data import add_noise, build_prompt
-from .retrieval import query_features
+from .retrieval import query_features, rerank_score
 from .tokenizer import BPETokenizer
 
 # Inputs chosen to hit the places where two implementations usually drift apart.
@@ -116,6 +117,48 @@ def dense_cases(retriever, queries: list[str], embedder) -> list[dict]:
     return cases
 
 
+def rerank_settings(max_facts: int) -> list[dict]:
+    """How the head's scores are fused in the fixtures: the facts shown are the best `max_facts` of the first k
+    candidates. Chosen to reach every branch of rerank_select: k = max_facts (the head only re-orders), k
+    larger (the head also lets in facts from further down), the retriever's score as a prior ("score"), nothing
+    of the retriever (weight 0), and its rank as a prior ("rank")."""
+    return [
+        {"k": max_facts, "weight": 4.0, "retriever_weight": 0.0, "kind": "score"},
+        {"k": max_facts + 2, "weight": 4.0, "retriever_weight": 6.0, "kind": "score"},
+        {"k": max_facts + 2, "weight": 4.0, "retriever_weight": 0.0, "kind": "rank"},
+        {"k": max_facts + 2, "weight": 1.5, "retriever_weight": 1.5, "kind": "rank"},
+    ]
+
+
+def rerank_cases(retriever, queries: list[str], reranker_embed, max_facts: int, n: int = 12) -> list[dict]:
+    """What the re-ranking head and the fusion return for questions and the facts the BM25 index retrieves.
+
+    Per question: the candidates (the retriever's best hits: id, language, score, the text the model would be
+    shown, document), the unit vector of every (question, candidate) sequence as the Python encoder computes it
+    (reranker_embed(question, texts)), the score of each with the quantised head, and for each setting of
+    rerank_settings the facts shown (ids, in fused order) and their priors. Given those vectors the JavaScript
+    port has to return the same scores, shown facts and priors, bit for bit (integer dot products, then the
+    same float64 operations in the same order)."""
+    settings = rerank_settings(max_facts)
+    width = max(s["k"] for s in settings)
+    dec = retriever.rerank
+    usable = [q for q in dict.fromkeys(queries) if len(retriever.search(q, width)) > max_facts]
+    step = max(1, len(usable) // n)
+    cases = []
+    for q in usable[::step][:n]:
+        hits = retriever.search(q, width)  # BM25 alone: the candidates do not depend on a forward pass
+        vectors = reranker_embed(q, [h.text for h in hits])
+        scores = [rerank_score(v, dec) for v in vectors]
+        runs = []
+        for setting in settings:
+            shown, priors = rerank_select(hits, scores[: setting["k"]], max_facts=max_facts, **setting)
+            runs.append({**setting, "max_facts": max_facts, "shown": [h.id for h in shown], "priors": priors})
+        cases.append({"q": q, "candidates": [{"id": h.id, "lang": h.lang, "score": h.score, "text": h.text,
+                                              "doc": h.doc} for h in hits],
+                      "vectors": vectors, "scores": scores, "settings": runs})
+    return cases
+
+
 def prompt_cases(tok: BPETokenizer, retriever, questions: list[str], block_size: int, cfg: PromptConfig) -> list[dict]:
     cases = []
     for i, q in enumerate(questions):
@@ -179,9 +222,10 @@ def trie_cases(tok: BPETokenizer, index: dict, n_docs: int = 3) -> list[dict]:
 
 def build_parity(tok: BPETokenizer, retriever=None, dataset=None, block_size: int = 384,
                  prompt_cfg: PromptConfig | None = None, n_dataset: int = 24, embedder=None,
-                 n_dense: int = 24) -> dict:
+                 n_dense: int = 24, reranker_embed=None, n_rerank: int = 12) -> dict:
     """All fixtures for one tokenizer / retrieval index. Deterministic. embedder(question) -> vector adds
-    the fused searches of an index that carries fact vectors."""
+    the fused searches of an index that carries fact vectors; reranker_embed(question, texts) -> vectors adds
+    the "rerank" cases of an index that carries a re-ranking head (n_rerank questions)."""
     import random
 
     prompt_cfg = prompt_cfg or PromptConfig()
@@ -204,6 +248,8 @@ def build_parity(tok: BPETokenizer, retriever=None, dataset=None, block_size: in
         if embedder is not None and getattr(retriever, "dense", None):
             step = max(1, len(queries) // n_dense)
             out["dense"] = dense_cases(retriever, queries[::step][:n_dense], embedder)
+        if reranker_embed is not None and getattr(retriever, "rerank", None):
+            out["rerank"] = rerank_cases(retriever, queries, reranker_embed, prompt_cfg.max_facts, n_rerank)
     long_question = "por favor me diga " * 40 + "onde ele mora?"
     out["prompt"] = prompt_cases(tok, retriever, [*queries[:12], long_question], block_size, prompt_cfg)
     return out

@@ -94,6 +94,24 @@ def test_ranked_decoding_pretraining_and_the_learned_ranking_are_described():
     assert "{{" not in text
 
 
+def test_a_distillation_teacher_is_disclosed_twice():
+    c = card()
+    c["training"].update(
+        retrieval={"weight": 3.0, "recall": {"lexical": {"test": {"recall@1": 0.5, "recall@4": 0.78}},
+                                             "fused": {"test": {"recall@1": 0.71, "recall@4": 0.93}}}},
+        distillation={"weight": 1.0, "k": 8, "teacher": {"model": "intfloat/multilingual-e5-base", "epochs": 2,
+                                                         "revision": "d128750597153bb5987e10b1c3493a34e5a4502a",
+                                                         "recall": {"test": {"recall@1": 0.802, "recall@4": 0.965}}}})
+    text = card_script.render(c, (ROOT / "MODEL_CARD.template.md").read_text(encoding="utf-8"))
+    assert "One outside model was used, during training only and never shipped" in text
+    assert "a teacher (`intfloat/multilingual-e5-base` at revision `d1287505`, 2 epochs" in text
+    assert "KL weight 1.0" in text
+    assert "The teacher is not shipped, its weights are not used and Brasa's weights still start random" in text
+    assert "first for 80.2% of the held-out test questions" in text and "(not a Brasa result)" in text
+    plain = card_script.render(card(), (ROOT / "MODEL_CARD.template.md").read_text(encoding="utf-8"))
+    assert "outside model" not in plain and "teacher" not in plain
+
+
 def test_the_readme_block_is_written_from_a_release_directory(tmp_path):
     import json
 
@@ -141,3 +159,118 @@ def test_the_readme_block_is_written_from_a_release_directory(tmp_path):
         sys.argv = argv
     text = readme.read_text()
     assert text.startswith("before\n") and text.endswith("after\n") and "STALE" not in text and "41.0" in text
+
+
+def reranked_card() -> dict:
+    c = card()
+    float32 = c["evaluation"]["float32"]
+    rerank_metrics = {"candidates_hit": 0.8, "retriever_gold_in_top1": 0.44, "gold_in_top1": 0.52,
+                      "gold_in_top2": 0.66, "gold_in_top4": 0.78, "oos_auc_max_score": 0.8123}
+    float32["headline"]["open_book_reranked"] = {"test": metrics(1278, 0.47, **rerank_metrics)}
+    float32["full"]["open_book_reranked"] = float32["full"]["open_book_retrieved"]
+    float32["decoding"]["prior"] = {"kind": "score", "weight": 16.0, "fixed": 0.0}
+    float32["decoding"]["rerank"] = {"k": 8, "weight": 4.0, "retriever_weight": 8.0, "kind": "score",
+                                     "chosen_on": "val", "tolerance": 0.5, "proxy_sweep": [], "sweep": []}
+    c["training"]["rerank"] = {
+        "mode": "joint", "weight": 0.5, "k_train": 8, "negatives": "folds:4,siblings:2,teacher:1", "folds": 5,
+        "null": True, "pooling": "last", "batch": 16,
+        "sequence": "[BOS] <|q|> question (at most 64 tokens) <|sep|> fact text (at most 96 tokens) <|sep|>",
+        "val": {"n": 400, "cand_hit": 0.9, "retriever_top1": 0.44, "rerank_top1": 0.55},
+        "teacher": {"model": "some-public-encoder", "source": "--rerank-teacher", "shipped": False}}
+    return c
+
+
+def test_a_reranked_card_discloses_the_head_its_setting_and_the_teacher():
+    template = (ROOT / "MODEL_CARD.template.md").read_text(encoding="utf-8")
+    text = card_script.render(reranked_card(), template)
+    assert "| float32 | open-book, retrieved facts re-ranked by the model's own head + ranking prior | "\
+           "held-out (test) | 1278 | 47.0% |" in text
+    assert "Breakdown of open-book, retrieved facts re-ranked by the model's own head + ranking prior, float32" in text
+    assert "each of the first 8 retrieved facts gets `4.0 x (its head score - the best head score)` nats" in text
+    assert "(weight 8.0, score form)" in text and "chosen on the validation questions" in text
+    assert "among the facts the head scores for 80.0%; it is the retriever's first hit for 44.0% and the first fact "\
+           "shown after re-ranking for 52.0%" in text
+    assert "AUC of 0.812" in text and "refusals are still decided by the language model" in text
+    assert "Re-ranking: a linear head on the same network's pooled final state scores `[BOS] <|q|> question" in text
+    assert "trained together with the language model (loss weight 0.5)" in text
+    assert "listwise: the gold fact against 8 candidates drawn as `folds:4,siblings:2,teacher:1`" in text
+    assert "a teacher) and a null option" in text
+    assert "retriever's first hit is the gold fact for 44.0% and the head's first choice for 55.0%" in text
+    assert "(`some-public-encoder`, used during training only): it is not shipped" in text
+    assert "{{" not in text
+
+
+def test_a_card_without_a_head_renders_without_a_word_about_re_ranking():
+    template = (ROOT / "MODEL_CARD.template.md").read_text(encoding="utf-8")
+    plain = card()
+    explicit_none = card()
+    explicit_none["training"]["rerank"] = None
+    text = card_script.render(plain, template)
+    assert text == card_script.render(explicit_none, template)
+    assert "e-rank" not in text and "rerank" not in text.lower().replace("re-rank", "")
+    # a probe on a run whose network also ranks, and one that does not
+    probe = reranked_card()
+    probe["training"]["rerank"].update(mode="probe", steps=1500, teacher=None)
+    note = card_script.rerank_note(probe["training"])
+    assert "trained alone on the frozen network (1500 steps, a linear probe)" in note and "a teacher)" not in note
+    assert "No teacher was used" in note
+    assert "Re-ranking: a linear head" in card_script.retriever_note(probe["training"]), "also without learned ranking"
+    hand = reranked_card()
+    hand["evaluation"]["float32"]["decoding"]["rerank"].update(chosen_on=None, weight=0)
+    assert "The values were given by hand" in card_script.decoding_note(hand["evaluation"]["float32"]["decoding"])
+    assert "head's weight is 0" in card_script.decoding_note(hand["evaluation"]["float32"]["decoding"])
+    unshipped = reranked_card()
+    unshipped["training"]["rerank"]["shipped"] = False
+    note = card_script.rerank_note(unshipped["training"])
+    assert "not exported: no decoding setting of this release uses it" in note and "int16" not in note
+
+
+def test_the_template_has_the_rerank_fields_the_card_writers_fill():
+    import json
+
+    from brasa.evaluate import _rerank_card_setting, _rerank_summary
+
+    template = json.loads((ROOT / "model-card.template.json").read_text(encoding="utf-8"))
+    summary = _rerank_summary({"mode": "joint", "config": {"k_train": 8}, "teacher": {"model": "x"}})
+    assert set(summary) == set(template["training"]["rerank"]) - {"_about"}
+    assert summary["teacher"]["shipped"] is False and _rerank_summary(None) is None
+    setting = {"k": 4, "weight": 2.0, "retriever_weight": 1.0, "kind": "score"}
+    assert set(_rerank_card_setting(setting, None)) == set(template["evaluation"]["float32"]["decoding"]["rerank"]) - {
+        "_about"}
+    assert "open_book_reranked" in template["evaluation"]["float32"]["headline"]
+
+
+def test_the_readme_block_has_the_reranked_rows_and_the_head_line(tmp_path):
+    import json
+
+    spec2 = importlib.util.spec_from_file_location("readme_results", ROOT / "scripts" / "readme_results.py")
+    readme_results = importlib.util.module_from_spec(spec2)
+    spec2.loader.exec_module(readme_results)
+
+    c = reranked_card()
+    float32 = c["evaluation"]["float32"]
+    float32["headline"]["open_book_ranked"] = {"test": metrics(1278, 0.41, gold_in_top1=0.44, gold_in_top2=0.6,
+                                                                gold_in_top4=0.75)}
+    float32["full"]["open_book_ranked"] = float32["full"]["open_book_retrieved"]
+    c["evaluation"]["int8"] = {"headline": {"open_book_reranked": {"test": metrics(1278, 0.465)}}}
+    release = tmp_path / "final"
+    release.mkdir()
+    (release / "model-card.json").write_text(json.dumps(c))
+    (release / "RELEASE.json").write_text(json.dumps({"run": "runs/x", "checkpoint": "last", "final_split_read": False,
+                                                      "released_at": "2026-11-13 09:00:00 -0300"}))
+    block = readme_results.release_block(release)
+    assert ("| held-out test | retrieved facts re-ranked by the model's own head + ranking prior | 1278 | 47.0 |"
+            in block)
+    assert "| held-out test | re-ranked by the head, **int8 weights** (what the browser runs) | 1278 | 46.5 |" in block
+    assert block.index("site default: retrieved facts + ranking prior") < block.index("re-ranked by the model's own")
+    assert "Re-ranking head (trained jointly with the language model): scores the first 8 retrieved facts, weight "\
+           "4.0, retriever prior weight 8.0 (`score`), chosen on the validation questions." in block
+    assert "gold fact among the candidates 80.0%, the retriever's first hit 44.0%, first after re-ranking 52.0%" \
+        in block
+    assert "at AUC 0.812" in block and "(`some-public-encoder`), which is not shipped" in block
+    without = card()
+    without["evaluation"]["float32"]["headline"]["open_book_ranked"] = {"test": metrics(1278, 0.41)}
+    without["evaluation"]["float32"]["full"]["open_book_ranked"] = \
+        without["evaluation"]["float32"]["full"]["open_book_retrieved"]
+    (release / "model-card.json").write_text(json.dumps(without))
+    assert "e-ranking head" not in readme_results.release_block(release)

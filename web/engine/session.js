@@ -23,11 +23,19 @@
 // fact the retriever put lower has to be that much more likely for the model to be chosen. The default is
 // the prior stored in the index (index.answers.prior, chosen on validation questions); `prior: false`
 // leaves the choice to the model alone, and a number sets the strength.
+//
+// When the index also carries a learned reranker (index.rerank), the retriever's best k candidates are
+// re-scored first: the model reads "<|q|> question <|sep|> fact <|sep|>" for each of them (the question once,
+// Engine.embedMany), a linear head turns each pooled state into a score, and rerankSelect fuses the scores
+// with the retriever's ranking into the facts to show (in the fused order) and their priors. The answer is
+// then built exactly as above from those facts. ask: rerank false keeps the retriever's own order; the
+// default is the setting stored in the index (index.rerank.decoding, chosen on validation questions).
+// An index without a rerank section takes none of these steps.
 
 import { Engine, seededRandom } from './engine.js';
 import { Tokenizer } from './tokenizer.js';
-import { AnswerTrie, Retriever, rankingPriors } from './retrieval.js';
-import { buildPrompt, DEFAULT_PROMPT, SPECIALS } from './prompt.js';
+import { AnswerTrie, Retriever, rankingPriors, rerankScore, rerankSelect } from './retrieval.js';
+import { buildPrompt, rerankPrefix, rerankSuffix, DEFAULT_PROMPT, SPECIALS } from './prompt.js';
 
 const now = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());
 
@@ -149,6 +157,7 @@ export class Session {
         specialTokens: this.tokenizer.specialIds, facts: this.retriever ? this.retriever.docs.length : 0,
         constrained: !!this.retriever, dense: !!(this.retriever && this.retriever.dense),
         prior: this.retriever ? this._prior(undefined) : null,
+        rerank: this._rerankInfo(),
         fetchMs, initMs: now() - t0 - fetchMs,
       },
     });
@@ -161,21 +170,38 @@ export class Session {
     if (mode === 'open' && !this.retriever) throw new Error('open-book mode needs a retrieval index');
     const cfg = this.promptConfig;
     const vector = mode === 'open' ? await this._questionVector(question, message.dense) : null;
-    const hits = mode === 'open' ? this.retriever.search(question, message.k ?? cfg.max_facts, message.lang ?? null, vector) : [];
+    const lang = message.lang ?? null;
+    const wanted = message.k ?? cfg.max_facts;
+    const rerank = mode === 'open' ? this._rerankOptions(message.rerank) : null;
+    let hits, reranked = null;
+    if (rerank) {
+      reranked = await this._rerank(question, this.retriever.search(question, Math.max(wanted, rerank.k), lang, vector), rerank, wanted);
+      hits = reranked.hits;
+    } else {
+      hits = mode === 'open' ? this.retriever.search(question, wanted, lang, vector) : [];
+    }
     const { ids, used } = buildPrompt(this.tokenizer, question, hits.map((h) => h.text), this.engine.contextLength, cfg);
     let constrain = message.constrain ?? !!this.retriever;
     if (constrain && !this.retriever) throw new Error('constrained decoding needs a retrieval index');
     if (constrain === true || (constrain === 'retrieved' && mode !== 'open')) constrain = mode === 'open' ? 'retrieved' : 'kb';
     if (constrain && constrain !== 'retrieved' && constrain !== 'kb') throw new Error(`unknown constrain option: ${constrain}`);
-    const lang = message.lang ?? null;
     const shown = hits.slice(0, used);
-    const prior = constrain === 'retrieved' ? this._prior(message.prior) : null;
+    let prior = constrain === 'retrieved' ? this._prior(message.prior) : null;
+    let priors = prior ? rankingPriors(shown, prior.weight, prior.kind) : null;
+    if (reranked && constrain === 'retrieved') {
+      // The fused values replace the retriever's ranking as the prior (weight 0 and k = max_facts: the same).
+      // ask.prior still switches every prior off (false or 0: the model alone decides among the facts shown)
+      // and supplies `fixed`; the retriever's weight is the rerank option's retriever_weight, not prior.weight.
+      const off = message.prior === false || message.prior === 0 || message.prior === null;
+      prior = off ? null : { kind: rerank.kind, weight: rerank.retrieverWeight, fixed: prior ? prior.fixed : 0 };
+      priors = off ? null : new Map(shown.filter((h) => reranked.priors.has(h.id)).map((h) => [h.id, reranked.priors.get(h.id)]));
+    }
     const constraint = !constrain ? null
       : constrain === 'kb' ? this._trie(lang)
-        : AnswerTrie.fromIndex(this.retriever.index, this.tokenizer, lang, null, shown.map((h) => h.id),
-          prior ? rankingPriors(shown, prior.weight, prior.kind) : null, prior ? prior.fixed : 0);
+        : AnswerTrie.fromIndex(this.retriever.index, this.tokenizer, lang, null, shown.map((h) => h.id), priors, prior ? prior.fixed : 0);
     const context = { type: 'context', id, mode, hits, used, constrained: !!constraint, constraint: constrain || null };
     if (mode === 'open') context.retriever = vector ? 'bm25+dense' : 'bm25';   // how the facts were ranked
+    if (reranked) context.rerank = reranked.info;                              // and how they were re-ranked
     if (constrain === 'retrieved') context.prior = prior;                      // how much that ranking weighs in the answer
     this.post(context);
     return this._generate(id, ids, {
@@ -184,7 +210,39 @@ export class Session {
       stopTokens: [this.tokenizer.specialIds[SPECIALS.eos]],
       constraint,
       constraintKind: constrain || null,
+    }, reranked ? { rerankMs: reranked.ms, rerankTokens: reranked.tokens } : null);
+  }
+
+  /**
+   * Re-rank the retriever's candidates: the model embeds "<|q|> question <|sep|> fact <|sep|>" for each of the
+   * best options.k (the question once), the head scores them, rerankSelect picks the facts to show.
+   * Returns { hits (the facts to show, with rerankScore and retrieverRank), priors (Map), info (the
+   * context message's `rerank`), ms, tokens }. A generation in progress is stopped first: the passes
+   * overwrite the engine's context.
+   */
+  async _rerank(question, found, options, maxFacts) {
+    await this._stopRunning();
+    const section = this.retriever.rerank;
+    const t0 = now();
+    const candidates = found.slice(0, options.k);
+    let scores = [], tokens = 0;
+    if (candidates.length) {
+      const prefix = rerankPrefix(this.tokenizer, question, section);
+      const suffixes = candidates.map((h) => rerankSuffix(this.tokenizer, h.text, section));
+      scores = this.engine.embedMany(prefix, suffixes, section.pooling).map((v) => rerankScore(v, section));
+      tokens = suffixes.reduce((n, s) => n + s.length, prefix.length);
+    }
+    const { shown, priors } = rerankSelect(found, scores, {
+      k: options.k, weight: options.weight, retrieverWeight: options.retrieverWeight, kind: options.kind, maxFacts,
     });
+    const hits = shown.map((h) => {
+      const rank = candidates.indexOf(h);
+      return { ...h, rerankScore: scores[rank], retrieverRank: rank };
+    });
+    return {
+      hits, priors, tokens, ms: now() - t0,
+      info: { ...options, scores: Array.from(scores), candidates: candidates.map((h) => h.id) },
+    };
   }
 
   /**
@@ -216,6 +274,38 @@ export class Session {
     return prior.weight || prior.fixed ? prior : null;
   }
 
+  /**
+   * The re-ranking of an `ask`: { k, weight, retrieverWeight, kind } or null (the retriever's order stands, and
+   * always when the index has no rerank section). option undefined or true: the index's own
+   * (index.rerank.k and .decoding); false or 0: none; a number: that weight; an object: merged over the
+   * index's ({ k, weight, retriever_weight, kind }).
+   */
+  _rerankOptions(option) {
+    const section = this.retriever && this.retriever.rerank;
+    if (!section || option === false || option === 0 || option === null) return null;
+    const d = section.decoding;
+    const base = { k: section.k, weight: d.weight, retrieverWeight: d.retriever_weight, kind: d.kind || 'score' };
+    const merged = { ...base };
+    if (typeof option === 'number') merged.weight = option;
+    else if (option && typeof option === 'object') {
+      const retrieverWeight = option.retriever_weight ?? option.retrieverWeight;
+      for (const [key, value] of Object.entries({ k: option.k, weight: option.weight, kind: option.kind, retrieverWeight })) {
+        if (value !== undefined) merged[key] = value;
+      }
+    }
+    if (!Number.isInteger(merged.k) || merged.k < 1) throw new Error(`rerank k must be a whole number of at least 1, not ${merged.k}`);
+    for (const key of ['weight', 'retrieverWeight']) {
+      if (typeof merged[key] !== 'number' || !Number.isFinite(merged[key])) throw new Error(`rerank ${key} must be a number`);
+    }
+    return merged;
+  }
+
+  /** ModelInfo.rerank: the default re-ranking of this index, { k, weight, retrieverWeight }, or null. */
+  _rerankInfo() {
+    const options = this._rerankOptions(undefined);
+    return options ? { k: options.k, weight: options.weight, retrieverWeight: options.retrieverWeight } : null;
+  }
+
   /** The trie of the allowed answers for one language (null: both), built once from the index. */
   _trie(lang) {
     const key = lang ?? 'any';
@@ -223,7 +313,7 @@ export class Session {
     return this.tries.get(key);
   }
 
-  async _generate(id, promptTokens, message) {
+  async _generate(id, promptTokens, message, extraStats = null) {
     if (!this.engine) throw new Error('no model is loaded');
     // One generation at a time: this one takes the slot at once (so that a later request can find and
     // abort it), then waits for the one it replaces to wind down.
@@ -289,6 +379,7 @@ export class Session {
           prefillMs: t1 - t0, decodeMs, kernel: engine.kernelName, constrained: !!message.constraint,
           constraint: message.constraint ? (message.constraintKind || 'custom') : null,
           tokensPerSecond: tokens.length > 1 && decodeMs > 0 ? ((tokens.length - 1) * 1000) / decodeMs : 0,
+          ...extraStats,
         },
       });
     } finally {

@@ -25,6 +25,56 @@ export interface RetrievalIndex {
   answers?: { max_sentences: number; canonical: { lang: 'pt' | 'en'; text: string }[]; prior?: DecodingPrior };
   /** The learned half, when the model also ranks the facts: one int8 vector per document. */
   dense?: DenseSection;
+  /** The learned reranker (a linear head on the model's pooled state), when the release trained one. */
+  rerank?: RerankSection;
+}
+
+/** How the reranker's score is fused into the ranking (see rerankSelect). */
+export interface RerankDecoding {
+  /** Weight of the score difference to the best candidate, in nats per score unit. */
+  weight: number;
+  /** Weight of the retriever's own ranking prior (rankingPriors) among the candidates. */
+  retriever_weight: number;
+  kind: 'rank' | 'score';
+}
+
+/**
+ * Head of the reranker, in retrieval.json (src/brasa/retrieval.py pack_rerank). The score of a question and a
+ * fact is s = w.h + b, h being the unit vector Engine.embedMany gives for
+ * <|bos|><|q|> question <|sep|> fact <|sep|> (rerankPrefix + rerankSuffix).
+ */
+export interface RerankSection {
+  version: 1;
+  /** Values of the head: the model's d_model. */
+  dim: number;
+  pooling: 'mean' | 'last';
+  /** Longest question and longest fact, in tokens, without the special tokens. */
+  max_question_tokens: number;
+  max_fact_tokens: number;
+  /** w = weight (int16 values) * scale. */
+  scale: number;
+  weight: number[];
+  bias: number;
+  /** How many of the retriever's best hits are re-ranked. */
+  k: number;
+  decoding: RerankDecoding;
+  /** The model file whose weights the head was trained and checked with ('i8', 'f16'). */
+  weights?: string;
+}
+
+/** The decoded section of Retriever.rerank. */
+export interface RerankHead {
+  k: number;
+  pooling: 'mean' | 'last';
+  dim: number;
+  /** The head's int16 values. */
+  wq: Int32Array;
+  /** scale / 32767: dot(wq, quantizeQuery(h)) * factor + bias is the score (h = quantized / 32767). */
+  factor: number;
+  bias: number;
+  decoding: RerankDecoding;
+  maxQuestionTokens: number;
+  maxFactTokens: number;
 }
 
 /**
@@ -99,6 +149,8 @@ export class Retriever implements RetrieverLike {
   readonly dense: {
     dim: number; pooling: 'mean' | 'last'; weight: number; maxTokens: number; factor: number; vectors: Int8Array;
   } | null;
+  /** The decoded rerank section of the index, or null when it has none. */
+  readonly rerank: RerankHead | null;
   /** One score per document: BM25, or the fusion with the cosine when a question vector is given. */
   scores(query: string, vector?: ArrayLike<number> | null): Float64Array;
   /**
@@ -115,6 +167,24 @@ export const PRIOR_KINDS: readonly ['rank', 'score'];
  * when weight is 0. A port of ranking_priors() in src/brasa/constrain.py.
  */
 export function rankingPriors(hits: readonly Pick<Hit, 'id' | 'score'>[], weight: number, kind?: 'rank' | 'score'): Map<string, number>;
+
+/**
+ * s = w.h + b for one (question, fact) pair: h rounded to int16 like a question vector, an exact integer dot
+ * product with the int16 head, then * factor + bias. Given the same h, equal to rerank_score() in Python.
+ */
+export function rerankScore(vector: ArrayLike<number>, rerank: Pick<RerankHead, 'wq' | 'factor' | 'bias'>): number;
+
+/**
+ * Fuse the reranker into the ranking: the facts to show (best maxFacts by fused value, fused order) and their
+ * priors in nats (fused value minus that of the first shown fact; empty when both weights are 0).
+ * hits[0..k) are the candidates and scores has one value per candidate. A port of rerank_select() in
+ * src/brasa/constrain.py; with weight 0 and k = maxFacts it is the retriever's order and rankingPriors.
+ */
+export function rerankSelect<T extends Pick<Hit, 'id' | 'score'>>(
+  hits: readonly T[],
+  scores: ArrayLike<number>,
+  options: { k: number; weight: number; retrieverWeight: number; kind?: 'rank' | 'score'; maxFacts: number },
+): { shown: T[]; priors: Map<string, number> };
 
 /** Token ids of `text` when it follows another sentence after one space. */
 export function continuationIds(tok: Tokenizer, text: string): number[];

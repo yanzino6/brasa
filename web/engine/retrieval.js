@@ -92,6 +92,20 @@ export class Retriever {
         vectors: new Int8Array(bytes.buffer, bytes.byteOffset, bytes.length),
       };
     }
+    /**
+     * The learned reranker, or null: { k, pooling, dim, wq: Int32Array, factor, bias, decoding,
+     * maxQuestionTokens, maxFactTokens }. See rerankScore and rerankSelect.
+     */
+    this.rerank = null;
+    if (index.rerank) {
+      const r = index.rerank;
+      if (r.version !== 1) throw new Error('unsupported rerank section in the retrieval index');
+      if (!Array.isArray(r.weight) || r.weight.length !== r.dim) throw new Error('the rerank section does not have dim weights');
+      this.rerank = {
+        k: r.k, pooling: r.pooling, dim: r.dim, wq: Int32Array.from(r.weight), factor: r.scale / QUERY_LEVELS, bias: Number(r.bias),
+        decoding: r.decoding, maxQuestionTokens: r.max_question_tokens, maxFactTokens: r.max_fact_tokens,
+      };
+    }
   }
 
   /**
@@ -149,6 +163,25 @@ export class Retriever {
   }
 }
 
+// ------------------------------------------------------------------------- learned reranking
+
+/**
+ * The score of one (question, fact) pair: s = w.h + b, where h is the unit vector the engine embeds
+ * "<|bos|><|q|>question<|sep|>fact<|sep|>" into (Engine.embedMany). h is rounded to int16 like a question
+ * vector and the weights are int16 too, so the dot product is an exact integer sum and, given the same h,
+ * Python and JavaScript return the same float64. A port of rerank_score() in src/brasa/retrieval.py.
+ * @param {ArrayLike<number>} vector
+ * @param {{ wq: Int32Array, factor: number, bias: number }} rerank  Retriever.rerank
+ */
+export function rerankScore(vector, rerank) {
+  const { wq } = rerank;
+  if (vector.length !== wq.length) throw new Error(`the vector has ${vector.length} values, the rerank head expects ${wq.length}`);
+  const q = quantizeQuery(vector);
+  let dot = 0;                           // integers: exact, whatever the order
+  for (let j = 0; j < wq.length; j++) dot += wq[j] * q[j];
+  return dot * rerank.factor + rerank.bias;
+}
+
 // ------------------------------------------------------------------------- constrained decoding
 
 /**
@@ -176,6 +209,34 @@ export function rankingPriors(hits, weight, kind = 'rank') {
   const top = hits[0].score;
   hits.forEach((h, i) => out.set(h.id, kind === 'score' && top > 0 ? -weight * (1 - h.score / top) : -weight * i));
   return out;
+}
+
+/**
+ * Fuse the reranker's scores into the ranking: { shown, priors } with shown the facts to put in the context
+ * (fused order) and priors a Map of fact id -> nats. A line-for-line port of rerank_select() in
+ * src/brasa/constrain.py. cand = hits[0..k), scores[i] = s(question, cand[i]); every candidate gets
+ *   c_i = rankingPriors(cand, retrieverWeight, kind)[id] + weight * (s_i - max s)
+ * in this order, in float64. The best maxFacts by c are shown, ties going to the retriever's order, and the
+ * prior of a shown fact is c_i - c of the first shown one. With weight 0 and k = maxFacts this is the
+ * retriever's own ranking and rankingPriors; with both weights 0 the priors are empty.
+ * @param {{ id: string, score: number }[]} hits
+ * @param {ArrayLike<number>} scores  one per hit of hits.slice(0, k)
+ * @param {{ k: number, weight: number, retrieverWeight: number, kind?: 'rank'|'score', maxFacts: number }} options
+ * @returns {{ shown: object[], priors: Map<string, number> }}
+ */
+export function rerankSelect(hits, scores, { k, weight, retrieverWeight, kind = 'rank', maxFacts }) {
+  const cand = hits.slice(0, k);
+  if (scores.length !== cand.length) throw new Error(`${scores.length} scores for ${cand.length} candidates`);
+  if (!cand.length) return { shown: [], priors: new Map() };
+  const base = rankingPriors(cand, retrieverWeight, kind);
+  let smax = -Infinity;
+  for (let i = 0; i < scores.length; i++) if (scores[i] > smax) smax = scores[i];
+  const c = cand.map((h, i) => (base.get(h.id) ?? 0) + weight * (scores[i] - smax));
+  const order = cand.map((_, i) => i).sort((a, b) => (c[a] > c[b] ? -1 : c[a] < c[b] ? 1 : a - b)).slice(0, Math.max(1, maxFacts));
+  const shown = order.map((i) => cand[i]);
+  if (!weight && !retrieverWeight) return { shown, priors: new Map() };
+  const top = c[order[0]];
+  return { shown, priors: new Map(order.map((i) => [cand[i].id, c[i] - top])) };
 }
 
 /**

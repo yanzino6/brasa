@@ -77,6 +77,7 @@ class EncoderConfig:
     hard_negatives: int = 1  # same-topic facts added per question (0 = in-batch negatives only)
     mined_negatives: int = 0  # facts mined for the question itself (the retriever's best wrong hits) added per question
     mined_top: int = 8  # how many of the retriever's wrong hits are kept as candidates per question
+    distill_k: int = 0  # teacher facts added per question as documents and KL candidates (make_batch's teacher=)
     noise_prob: float = 0.5  # share of the questions that get surface noise (case, accents, typos)
     index: str = "fields"  # layout of the BM25 index used in the fused evaluation
     vocab_size: int = DEFAULT_VOCAB_SIZE
@@ -142,6 +143,39 @@ def contrastive_loss(q: torch.Tensor, d: torch.Tensor, positive: torch.Tensor, f
     return F.cross_entropy(logits, positive)
 
 
+@dataclass
+class DistillTargets:
+    """What a teacher says about a batch (make_batch with teacher=): candidates[i, j] is True where document j is
+    in row i's candidate set (its gold document and its own teacher facts), scores[i, j] the teacher's cosine
+    there (0 elsewhere). A row the teacher has no scores for has an empty candidate set."""
+
+    candidates: torch.Tensor  # (B, M) bool
+    scores: torch.Tensor  # (B, M) float
+
+
+_MASKED = -1e9  # finite on purpose: -inf times a zero probability is nan, in the value and in the gradient
+
+
+def distillation_loss(q: torch.Tensor, d: torch.Tensor, targets: DistillTargets, student_temperature: float,
+                      teacher_temperature: float) -> torch.Tensor:
+    """KL(teacher || student), averaged over the rows that have a candidate set of at least two (the gold document
+    and one teacher fact: with a single candidate both distributions are 1.0 and the row only dilutes the mean).
+
+    Per row, over ITS candidates only (the gold document and its own teacher facts): the teacher distribution is
+    softmax(teacher cosine / teacher_temperature), the student's is softmax(q . d / student_temperature). It is
+    zero when the two agree, and its gradient flows into q and d. Other rows' documents and the in-batch
+    negatives are left to the InfoNCE term, because the teacher has no score for them."""
+    rows = (targets.candidates.sum(dim=1) >= 2).to(q.device)
+    if not bool(rows.any()):
+        return q.sum() * 0.0
+    cand = targets.candidates.to(q.device)[rows]
+    student = ((q[rows] @ d.T).float() / student_temperature).masked_fill(~cand, _MASKED)
+    teacher = (targets.scores.to(q.device)[rows].float() / teacher_temperature).masked_fill(~cand, _MASKED)
+    log_p, log_q = F.log_softmax(teacher, dim=-1), F.log_softmax(student, dim=-1)
+    kl = (log_p.exp() * (log_p - log_q)).masked_fill(~cand, 0.0).sum(dim=-1)
+    return kl.mean()
+
+
 # --------------------------------------------------------------------------------------- data
 def training_pairs(dataset: Dataset) -> list[tuple[str, str, tuple[str, ...], str]]:
     """(question, gold fact id, all gold fact ids, language) for every training question with facts."""
@@ -169,31 +203,67 @@ def mine_negatives(dataset: Dataset, retriever, top: int = 8) -> dict[tuple[str,
 
 
 def make_batch(pairs, dataset: Dataset, siblings: dict[str, list[str]], tok: BPETokenizer, cfg: EncoderConfig,
-               step: int, mined: dict[tuple[str, str], list[str]] | None = None):
+               step: int, mined: dict[tuple[str, str], list[str]] | None = None, teacher=None):
     """(question ids, document ids, positive column per row, false-negative mask): pure function of (seed, step).
-    mined (mine_negatives) adds cfg.mined_negatives of each question's own hard negatives to the documents."""
+    mined (mine_negatives) adds cfg.mined_negatives of each question's own hard negatives to the documents.
+    teacher (distill.Teacher, with cfg.distill_k > 0) adds each question's cfg.distill_k best teacher facts that are
+    not gold (best first, no sampling) as further documents, reusing a column when the same text is already a
+    document, and returns a fifth element, DistillTargets. A question the teacher has no score for (or none for
+    its gold fact) gets nothing added. The first four elements are the same as without a teacher up to the
+    appended documents."""
     rng = random.Random(cfg.seed * 1_000_003 + step)
     rows = rng.sample(pairs, min(cfg.batch, len(pairs)))
-    questions, docs, doc_fact = [], [], []
+    questions, docs, doc_fact, doc_lang = [], [], [], []
     for q, fact, _, lang in rows:
         questions.append(question_ids(tok, add_noise(q, rng) if rng.random() < cfg.noise_prob else q))
         docs.append(fact_ids(tok, dataset.facts[fact].text(lang)))
         doc_fact.append(fact)
+        doc_lang.append(lang)
     for _, fact, gold, lang in rows:
         pool_ = [f for f in siblings[fact] if f not in gold]
         for neg in rng.sample(pool_, min(cfg.hard_negatives, len(pool_))):
             docs.append(fact_ids(tok, dataset.facts[neg].text(lang)))
             doc_fact.append(neg)
+            doc_lang.append(lang)
     if mined and cfg.mined_negatives > 0:
         for q, _, gold, lang in rows:
             pool_ = [f for f in mined.get((q, lang), []) if f not in gold]
             for neg in rng.sample(pool_, min(cfg.mined_negatives, len(pool_))):
                 docs.append(fact_ids(tok, dataset.facts[neg].text(lang)))
                 doc_fact.append(neg)
+                doc_lang.append(lang)
+    candidates = []  # per row: ([columns], [teacher scores]) or None
+    if teacher is not None and cfg.distill_k > 0:
+        column: dict[tuple[str, str], int] = {}
+        for j in reversed(range(len(docs))):  # the first column of a (fact, language) wins
+            column[(doc_fact[j], doc_lang[j])] = j
+        for i, (q, fact, gold, lang) in enumerate(rows):
+            entry = teacher.get(q, lang)
+            if entry is None or fact not in entry.scores:
+                candidates.append(None)
+                continue
+            cols, scores = [i], [entry.scores[fact]]
+            for neg in [f for f in entry.ranked if f not in gold][: cfg.distill_k]:
+                if (neg, lang) not in column:
+                    column[(neg, lang)] = len(docs)
+                    docs.append(fact_ids(tok, dataset.facts[neg].text(lang)))
+                    doc_fact.append(neg)
+                    doc_lang.append(lang)
+                cols.append(column[(neg, lang)])
+                scores.append(entry.scores[neg])
+            candidates.append((cols, scores))
     positive = torch.arange(len(rows))
     false_negative = torch.tensor([[doc_fact[j] in gold and j != i for j in range(len(docs))]
                                    for i, (_, _, gold, _) in enumerate(rows)])
-    return questions, docs, positive, false_negative
+    if teacher is None:
+        return questions, docs, positive, false_negative
+    mask = torch.zeros(len(rows), len(docs), dtype=torch.bool)
+    teacher_scores = torch.zeros(len(rows), len(docs))
+    for i, c in enumerate(candidates):
+        if c is not None:
+            mask[i, c[0]] = True
+            teacher_scores[i, c[0]] = torch.tensor(c[1])
+    return questions, docs, positive, false_negative, DistillTargets(mask, teacher_scores)
 
 
 # --------------------------------------------------------------------------------------- retrieval

@@ -170,6 +170,41 @@ def quantize_query(vector) -> np.ndarray:
     return np.clip(np.floor(v * QUERY_LEVELS + 0.5), -QUERY_LEVELS, QUERY_LEVELS).astype(np.int64)
 
 
+def pack_rerank(weight, bias: float, *, pooling: str = "last", max_question_tokens: int = 64,
+                max_fact_tokens: int = 96, k: int = 4, decoding: dict) -> dict:
+    """The "rerank" section of an index: the linear head s = w.h + b that scores a (question, fact) pair.
+
+    h is the unit vector the engine embeds "[BOS, Q, question, SEP, fact, SEP]" into. w is stored as int16
+    with one scale (scale = max|w| / 32767), like the question vector, so the score is an integer dot
+    product times one factor plus the bias: given the same h, Python and JavaScript agree bit for bit.
+    k is how many retrieved facts are scored; decoding = {"weight", "retriever_weight", "kind"} is how the
+    scores are fused into the ranking (constrain.rerank_select)."""
+    w = np.asarray(weight, dtype=np.float64).reshape(-1)
+    scale = float(np.abs(w).max()) / QUERY_LEVELS or 1.0
+    wq = np.clip(np.floor(w / scale + 0.5), -QUERY_LEVELS, QUERY_LEVELS).astype(np.int64)
+    return {"version": 1, "dim": int(w.size), "pooling": pooling, "max_question_tokens": int(max_question_tokens),
+            "max_fact_tokens": int(max_fact_tokens), "scale": scale, "weight": wq.tolist(), "bias": float(bias),
+            "k": int(k), "decoding": {"weight": float(decoding["weight"]),
+                                      "retriever_weight": float(decoding["retriever_weight"]),
+                                      "kind": str(decoding["kind"])}}
+
+
+def decode_rerank(section: dict) -> dict:
+    """A rerank section ready to score with: `wq` (int64 array), `factor` = scale / QUERY_LEVELS and `bias`,
+    plus the other fields as they are."""
+    if section.get("version") != 1:
+        raise ValueError("unsupported rerank section in the retrieval index")
+    if len(section["weight"]) != section["dim"]:
+        raise ValueError("the rerank section does not have dim weights")
+    return {**section, "wq": np.asarray(section["weight"], dtype=np.int64),
+            "factor": section["scale"] / QUERY_LEVELS, "bias": float(section["bias"])}
+
+
+def rerank_score(vector, dec: dict) -> float:
+    """s = w.h + b for a decoded section: the integer dot with the int16 vector, times the factor, plus b."""
+    return float(int(dec["wq"] @ quantize_query(vector))) * dec["factor"] + dec["bias"]
+
+
 class Bm25Retriever:
     def __init__(self, index: dict):
         if index.get("type") != "bm25" or index.get("version") != 1:
@@ -189,6 +224,7 @@ class Bm25Retriever:
             self.dense = {"matrix": matrix.reshape(len(self.docs), dense["dim"]),
                           "factor": dense["scale"] / QUERY_LEVELS, "weight": dense["weight"],
                           "pooling": dense["pooling"], "max_tokens": dense["max_tokens"]}
+        self.rerank: dict | None = decode_rerank(index["rerank"]) if index.get("rerank") else None
 
     def with_dense(self, vectors, weight: float, pooling: str = "mean", max_tokens: int = 128) -> Bm25Retriever:
         """A retriever over the same documents whose index also carries their vectors (see pack_dense)."""

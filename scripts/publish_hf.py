@@ -194,6 +194,8 @@ def model_index(card: dict) -> list[str]:
 def front_matter(card: dict) -> str:
     tags = ["from-scratch", "gpt", "small-language-model", "question-answering", "retrieval-augmented",
             "retrieval-augmented-generation", "webassembly"]
+    if (card.get("training") or {}).get("distillation"):
+        tags.append("knowledge-distillation")  # a teacher shaped the ranking during training (see the card)
     lines = ["---", "license: mit", "language:", "  - pt", "  - en", "library_name: pytorch",
              "pipeline_tag: text-generation", "tags:", *[f"  - {t}" for t in tags], *model_index(card), "---"]
     return "\n".join(lines) + "\n"

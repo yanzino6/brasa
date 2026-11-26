@@ -1,10 +1,12 @@
 // Ask an exported model questions through the browser session, in Node: the answers a visitor would get.
 //
 //   node web/engine/tools/ask.mjs <export-dir> --questions questions.txt [--wasm web/wasm/kernel.wasm]
-//        [--format i8] [--prior 24 | --no-prior] [--free] [--closed] [--lexical]
+//        [--format i8] [--prior 24 | --no-prior] [--no-rerank | --rerank-weight 2] [--free] [--closed] [--lexical]
 //
 // questions.txt holds one question per line. Prints one JSON line per question:
-//   { question, answer, mode, constraint, prior, retriever, facts: [fact ids in the prompt], tokens }
+//   { question, answer, mode, constraint, prior, retriever, rerank, facts: [fact ids in the prompt], tokens }
+// (rerank: what the learned reranker of the index did, { k, weight, retrieverWeight, kind, scores, candidates },
+// or null when the index has none or --no-rerank was given)
 // the same fields as `python -m brasa.sample --export <dir> --json`, so that the two can be compared line by
 // line (scripts/compare_answers.py): the end-to-end check that the engine answers like the evaluated model.
 import fs from 'node:fs';
@@ -18,7 +20,7 @@ const toArrayBuffer = (b) => b.buffer.slice(b.byteOffset, b.byteOffset + b.byteL
 const dir = args[0];
 const questionsPath = opt('questions', null);
 if (!dir || dir.startsWith('--') || !questionsPath) {
-  console.error('usage: node ask.mjs <export-dir> --questions FILE [--wasm kernel.wasm] [--format i8] [--prior N | --no-prior] [--free] [--closed] [--lexical]');
+  console.error('usage: node ask.mjs <export-dir> --questions FILE [--wasm kernel.wasm] [--format i8] [--prior N | --no-prior] [--no-rerank | --rerank-weight N] [--free] [--closed] [--lexical]');
   process.exit(2);
 }
 
@@ -43,6 +45,8 @@ if (flag('closed')) extra.mode = 'closed';
 if (flag('lexical')) extra.dense = false;
 if (flag('no-prior')) extra.prior = false;
 else if (opt('prior', null) !== null) extra.prior = Number(opt('prior'));
+if (flag('no-rerank')) extra.rerank = false;
+else if (opt('rerank-weight', null) !== null) extra.rerank = { weight: Number(opt('rerank-weight')) };
 
 const questions = fs.readFileSync(questionsPath, 'utf8').split('\n').map((q) => q.trim()).filter(Boolean);
 let id = 0;
@@ -55,7 +59,7 @@ for (const question of questions) {
   if (error || !done) throw new Error(`${question}: ${error ? error.message : 'no answer'}`);
   console.log(JSON.stringify({
     question, answer: done.text, mode: context.mode, constraint: context.constraint, prior: context.prior ?? null,
-    retriever: context.retriever ?? null, facts: context.hits.slice(0, context.used).map((h) => h.id),
+    retriever: context.retriever ?? null, rerank: context.rerank ?? null, facts: context.hits.slice(0, context.used).map((h) => h.id),
     tokens: done.tokens.length,
   }));
 }

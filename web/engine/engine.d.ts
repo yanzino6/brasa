@@ -183,6 +183,13 @@ export class Engine {
    * (Retriever.search with a vector). Overwrites the context: the next feed() starts from an empty cache.
    */
   embed(tokens: ArrayLike<number>, pooling?: 'mean' | 'last'): Float32Array;
+  /**
+   * embed(prefix + suffix, pooling) for several suffixes that share a prefix, running the prefix once: the
+   * cache is rewound to the end of the prefix for every suffix. Each vector equals the one embed() gives
+   * for the whole sequence, bit for bit. Default pooling is 'last'. Throws when a suffix is empty or
+   * prefix + suffix exceeds the context length. Overwrites the context, like embed().
+   */
+  embedMany(prefix: ArrayLike<number>, suffixes: ArrayLike<number>[], pooling?: 'mean' | 'last'): Float32Array[];
 
   /** Turn the inspection buffers on or off (both off by default; off costs nothing). */
   setCapture(options?: { attention?: boolean; norms?: boolean }): void;

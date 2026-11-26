@@ -73,7 +73,8 @@
    "word_dropout_rate": null,
    "counterfactual_prob": null,
    "context_folds": null,
-   "importance_power": null
+   "importance_power": null,
+   "kind_weights": null
   },
   "index": null,
   "label_smoothing": null,
@@ -99,6 +100,48 @@
    }
   },
   "contexts_from": null,
+  "distillation": {
+   "_about": "null unless the run was trained with --distill-from. A fine-tuned teacher (a public multilingual encoder, trained on the TRAINING pairs only by scripts/teacher.py) gave soft scores for the training questions; the student's learned ranking was pulled towards them with a KL term and the teacher's best facts as extra negatives. The teacher is never shipped and its weights are never used: Brasa's weights start random. teacher.recall is a reference row on held-out questions, never a training signal.",
+   "weight": null,
+   "k": null,
+   "teacher_temperature": null,
+   "student_temperature": null,
+   "candidates": null,
+   "shipped": false,
+   "teacher": {
+    "dir": null,
+    "scores_sha256": null,
+    "coverage": {},
+    "model": null,
+    "revision": null,
+    "data_dir": null,
+    "epochs": null,
+    "seed": null,
+    "train_pairs": null,
+    "recall": {}
+   }
+  },
+  "rerank": {
+   "_about": "null unless the run has a re-ranking head (brasa.train --rerank-weight, or brasa.rerank --probe on a frozen network). The same network scores `sequence` for each of the top-k retrieved facts with one linear head on its pooled final state (the head ships as int16 in retrieval.json \"rerank\"), and the scores are fused into the decoding prior (evaluation.<fmt>.decoding.rerank). Trained listwise: the gold fact against `negatives` (BM25 facts from cross-fitted indexes that never saw the question's fold, same-topic siblings and, optionally, a teacher's best facts) and a null column. weight: the joint loss weight (null for a probe); val: held-out validation questions, the retriever's top-1 against the head's; shipped: false when no decoding setting uses the head (the export leaves it out). A teacher, if any, is never shipped.",
+   "mode": null,
+   "weight": null,
+   "k_train": null,
+   "negatives": null,
+   "folds": null,
+   "fold_top": null,
+   "null": null,
+   "pooling": null,
+   "batch": null,
+   "sequence": null,
+   "steps": null,
+   "lr": null,
+   "final_loss": null,
+   "retriever": null,
+   "prep_seconds": null,
+   "val": {},
+   "teacher": null,
+   "shipped": true
+  },
   "retrieval_weight": null,
   "retrieval": {
    "_about": "null unless the run was trained with --retrieval-weight (the network also ranks the facts). weight: how much the cosine counts next to the normalised BM25 score, chosen on validation; recall: gold facts among the first k hits on held-out questions, for BM25 alone, the learned ranking alone and their fusion.",
@@ -168,7 +211,7 @@
   }
  },
  "evaluation": {
-  "_about": "One entry per weight format: float32 (the checkpoint, written by brasa.evaluate), float16 and int8 (the exported weights, written by brasa.export). Modes: open_book, closed_book (free decoding), open_book_constrained, closed_book_constrained (any curated sentence), open_book_retrieved (only the retrieved facts), open_book_ranked (the same with the retriever's ranking as a prior: the site's default) and first_hit (no model). `headline[mode][seen|val|test|final]` holds n, em, f1, in_scope_em, in_scope_f1, key_span_recall, refusal_precision, refusal_recall, language_consistency, unsupported_number_rate, verbatim_rate, right_topic_rate and, open-book only, retrieval_hit, gold_in_top1/2/4, em_when_gold_retrieved, em_when_gold_missed. `full[mode][split]` holds the same metrics as overall / by_lang / by_kind / by_topic / by_retrieval. `decoding` records how the open-book rows were produced: the retriever (bm25, bm25+own, bm25+encoder, with the fusion weight) and the ranking prior of open_book_ranked (kind, weight, fixed), chosen on validation by `brasa.evaluate --tune-prior`.",
+  "_about": "One entry per weight format: float32 (the checkpoint, written by brasa.evaluate), float16 and int8 (the exported weights, written by brasa.export). Modes: open_book, closed_book (free decoding), open_book_constrained, closed_book_constrained (any curated sentence), open_book_retrieved (only the retrieved facts), open_book_ranked (the same with the retriever's ranking as a prior: the site's default), open_book_reranked (the same with the retrieved facts re-ordered by the re-ranking head; only for runs that have one) and first_hit (no model). `headline[mode][seen|val|test|final]` holds n, em, f1, in_scope_em, in_scope_f1, key_span_recall, refusal_precision, refusal_recall, language_consistency, unsupported_number_rate, verbatim_rate, right_topic_rate and, open-book only, retrieval_hit, gold_in_top1/2/4, em_when_gold_retrieved, em_when_gold_missed (open_book_reranked also: candidates_hit, the gold fact among the facts the head scored; retriever_gold_in_top1, the retriever's own first hit before re-ranking, so gold_in_top1/2/4 are measured AFTER re-ranking; shown_other_lang, shown facts in the other language than the question; oos_auc_max_score, the area under the ROC of the best head score telling questions with a fact from those without: a diagnostic, it does not decide refusals). `full[mode][split]` holds the same metrics as overall / by_lang / by_kind / by_topic / by_retrieval. `decoding` records how the open-book rows were produced: the retriever (bm25, bm25+own, bm25+encoder, with the fusion weight) and the ranking prior of open_book_ranked (kind, weight, fixed), chosen on validation by `brasa.evaluate --tune-prior`.",
   "float32": {
    "checkpoint": null,
    "seconds": null,
@@ -183,6 +226,17 @@
      "kind": null,
      "weight": null,
      "fixed": null
+    },
+    "rerank": {
+     "_about": "Present when open_book_reranked was evaluated. k: retrieved facts the head scores; weight: nats per unit of head score; retriever_weight and kind: the retriever's ranking prior kept next to it; chosen_on: \"val\" when `brasa.evaluate --tune-rerank` chose them (proxy_sweep: the stage-1 grid without decoding; sweep: the decoded points), null for values given on the command line.",
+     "k": null,
+     "weight": null,
+     "retriever_weight": null,
+     "kind": null,
+     "chosen_on": null,
+     "tolerance": null,
+     "proxy_sweep": [],
+     "sweep": []
     }
    },
    "headline": {
@@ -192,6 +246,7 @@
     "closed_book_constrained": {},
     "open_book_retrieved": {},
     "open_book_ranked": {},
+    "open_book_reranked": {},
     "first_hit": {}
    },
    "full": {}

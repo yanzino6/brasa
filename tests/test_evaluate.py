@@ -6,6 +6,7 @@ import json
 
 import pytest
 import torch
+from conftest import small_dataset
 
 from brasa.config import PromptConfig
 from brasa.data import QARecord, build_prompt
@@ -13,6 +14,7 @@ from brasa.evaluate import (
     MODES,
     FactMatcher,
     aggregate,
+    auc,
     contains_span,
     detect_language,
     evaluate_model,
@@ -21,10 +23,12 @@ from brasa.evaluate import (
     generate_answers,
     headline,
     is_refusal,
+    load_reranker,
     numbers,
     report,
     score_record,
     tune_prior,
+    tune_rerank,
     update_model_card,
 )
 
@@ -359,3 +363,310 @@ def test_model_card_sections_are_merged(tmp_path):
     data = json.loads(card.read_text(encoding="utf-8"))
     assert data["evaluation"] == {"float32": {"em": 0.5}, "int8": {"em": 0.49}}
     assert data["name"] == "brasa-4m" and data["schema_version"] == 1 and "updated_at" in data
+
+
+# --------------------------------------------------------------------------------------- open_book_reranked
+@pytest.fixture(scope="module")
+def reranking(tok, dataset):
+    """A random 1-layer model with a random (non-zero) re-ranking head: scores that mean nothing, but are a
+    deterministic function of (question, fact)."""
+    from brasa.config import GPTConfig
+    from brasa.fixtures import random_model
+    from brasa.rerank import RerankConfig, Reranker, RerankHead
+
+    model = random_model(GPTConfig(vocab_size=tok.vocab_size, block_size=1024, n_layer=1, n_head=2, d_model=32))
+    head = RerankHead(32)
+    gen = torch.Generator().manual_seed(5)
+    with torch.no_grad():
+        head.linear.weight.copy_(torch.randn(1, 32, generator=gen) * 3)
+        head.linear.bias.fill_(0.2)
+    cfg = RerankConfig(max_question_tokens=24, max_fact_tokens=48)
+    return model, Reranker.from_head(model, tok, head, cfg, device="cpu")
+
+
+def _rows(tok, dataset, retriever, model, reranker, modes, splits=("test",), **kw):
+    _, rows = evaluate_model(model, tok, dataset, retriever, "cpu", splits=splits, modes=modes, max_new_tokens=600,
+                             reranker=reranker, **kw)
+    return {mode: [r for r in rows if r["mode"] == mode] for mode in modes}
+
+
+def test_reranked_with_weight_zero_and_k_equal_to_the_facts_shown_is_the_ranked_mode(tok, dataset, retriever,
+                                                                                    reranking):
+    model, reranker = reranking
+    max_facts = PromptConfig().max_facts
+    for prior in ({"kind": "score", "weight": 6.0, "fixed": -1.0}, {"kind": "rank", "weight": 2.0, "fixed": 0.0},
+                  {"kind": "score", "weight": 0.0, "fixed": 0.0}):
+        rerank = {"k": max_facts, "weight": 0.0, "retriever_weight": prior["weight"], "kind": prior["kind"]}
+        out = _rows(tok, dataset, retriever, model, reranker, ("open_book_ranked", "open_book_reranked"),
+                    prior=prior, rerank=rerank)
+        ranked, reranked = out["open_book_ranked"], out["open_book_reranked"]
+        assert len(ranked) == len(reranked) > 0
+        for a, b in zip(ranked, reranked, strict=True):
+            assert (a["id"], a["pred"], a["retrieved"]) == (b["id"], b["pred"], b["retrieved"]), prior
+        # and when the setting is left to the prior of the run (retriever_weight, kind), the same
+        again = _rows(tok, dataset, retriever, model, reranker, ("open_book_reranked",), prior=prior,
+                      rerank={"weight": 0.0})["open_book_reranked"]
+        assert [r["pred"] for r in again] == [r["pred"] for r in ranked]
+
+
+def test_reranked_answers_are_shown_facts_or_fixed_answers_and_k_widens_only_the_candidates(tok, dataset, retriever,
+                                                                                            reranking):
+    model, reranker = reranking
+    max_facts = PromptConfig().max_facts
+    rerank = {"k": 8, "weight": 4.0, "retriever_weight": 3.0, "kind": "score"}
+    rows = _rows(tok, dataset, retriever, model, reranker, ("open_book_reranked",),
+                 prior={"kind": "score", "weight": 3.0, "fixed": 0.0}, rerank=rerank)["open_book_reranked"]
+    fixed = {c["text"] for c in retriever.index["answers"]["canonical"]}
+    assert rows
+    for r in rows:
+        assert r["answer_facts"] is None or set(r["answer_facts"]) <= set(r["retrieved"]), r
+        assert r["answer_facts"] is not None or r["pred"] in fixed, r
+        assert len(r["retrieved"]) <= max_facts
+        assert set(r["retrieved"]) <= set(r["candidates"]) and len(r["candidates"]) <= 8
+        assert len(r["rerank_scores"]) == len(r["candidates"])
+    assert all(len(r["retrieved"]) == max_facts for r in rows if len(r["candidates"]) >= max_facts)
+    assert any(len(r["candidates"]) == 8 for r in rows), "the head scored k facts"
+    assert any(r["retrieved"] != r["candidates"][:max_facts] for r in rows), "the head moved something"
+    rep = report(rows)
+    o = rep["overall"]
+    assert o["candidates_hit"] >= o["retrieval_hit"] >= 0.0 and 0.0 <= o["candidates_hit"] <= 1.0
+    assert o["retriever_gold_in_top1"] <= o["candidates_hit"]
+    assert o["oos_auc_max_score"] is not None and 0.0 <= o["oos_auc_max_score"] <= 1.0
+    head = headline({"open_book_reranked": {"test": rep}})["open_book_reranked"]["test"]
+    assert {"candidates_hit", "retriever_gold_in_top1", "oos_auc_max_score", "gold_in_top1"} <= set(head)
+    plain = headline({"x": {"test": report(_rows(tok, dataset, retriever, model, None, ("open_book_retrieved",))
+                                           ["open_book_retrieved"])}})["x"]["test"]
+    assert "candidates_hit" not in plain and "oos_auc_max_score" not in plain, "other modes are untouched"
+
+
+def test_auc_counts_ties_half():
+    assert auc([3.0, 4.0], [1.0, 2.0]) == 1.0 and auc([1.0], [2.0]) == 0.0
+    assert auc([1.0, 2.0], [1.0, 2.0]) == 0.5 and auc([], [1.0]) is None
+
+
+def test_reranked_mode_says_what_is_missing(tok, dataset, retriever, reranking, tmp_path):
+    from brasa.rerank import RerankConfig, RerankHead, save_head
+    from brasa.retrieval import Bm25Retriever
+
+    model, reranker = reranking
+    with pytest.raises(ValueError, match="needs a reranker:"):
+        evaluate_model(model, tok, dataset, retriever, "cpu", splits=("test",), modes=("open_book_reranked",))
+    with pytest.raises(ValueError, match="reranker setting"):
+        evaluate_model(model, tok, dataset, retriever, "cpu", splits=("test",), modes=("open_book_reranked",),
+                       reranker=reranker)
+    with pytest.raises(ValueError, match="no re-ranking head"):
+        load_reranker(tmp_path, "last", model, tok, retriever, "cpu")
+    # the setting stored in the index is the default
+    section = reranker.dec | {"k": 6, "decoding": {"weight": 0.0, "retriever_weight": 0.0, "kind": "score"}}
+    section = {k: v for k, v in section.items() if k not in ("wq", "factor")}
+    section["bias"] = float(reranker.dec["bias"])
+    shipped = Bm25Retriever({**retriever.index, "rerank": section})
+    rows = _rows(tok, dataset, shipped, model, reranker, ("open_book_reranked",))["open_book_reranked"]
+    assert max(len(r["candidates"]) for r in rows) == 6
+    # a head on disk is found, as is the one of a checkpoint
+    head = RerankHead(32)
+    save_head(tmp_path / "rerank_head.pt", head, RerankConfig(max_question_tokens=10))
+    loaded = load_reranker(tmp_path, "last", model, tok, retriever, "cpu")
+    assert loaded.cfg.max_question_tokens == 10 and loaded.dec["dim"] == 32
+
+
+def test_tune_rerank_reads_only_the_validation_split(tok, dataset, retriever, reranking, monkeypatch):
+    import brasa.evaluate as ev
+
+    model, reranker = reranking
+    seen_splits: list[tuple] = []
+    asked: list[str] = []
+    real = ev.evaluate_model
+
+    def spy(*args, **kwargs):
+        seen_splits.append(tuple(kwargs.get("splits", ())))
+        return real(*args, **kwargs)
+
+    class Spy:
+        def __init__(self, inner):
+            self.inner = inner
+
+        def split(self, name):
+            asked.append(name)
+            return self.inner.split(name)
+
+        def __getattr__(self, name):
+            return getattr(self.inner, name)
+
+    monkeypatch.setattr(ev, "evaluate_model", spy)
+    prior = {"kind": "score", "weight": 4.0, "fixed": 0.0}
+    out = tune_rerank(model, tok, Spy(dataset), retriever, reranker, "cpu", PromptConfig(), prior,
+                      ks=(4, 6), weights=(0.0, 2.0, 16.0))
+    assert set(asked) == {"val"} and seen_splits and set(seen_splits) == {("val",)}
+    assert out["split"] == "val" and set(out) == {"rerank", "split", "tolerance", "proxy_sweep", "sweep"}
+    proxy = out["proxy_sweep"]
+    assert len(proxy) == 2 * 3 * 2 and {p["retriever_weight"] for p in proxy} == {0.0, 4.0}
+    assert all(set(p) == {"k", "weight", "retriever_weight", "top1", "n"} and 0 <= p["top1"] <= 1 for p in proxy)
+    sweep = out["sweep"]
+    assert len(sweep) == len(seen_splits) <= 4
+    plain = {"k": PromptConfig().max_facts, "weight": 0.0, "retriever_weight": 4.0}
+    assert plain in [{k: row[k] for k in plain} for row in sweep], "the plain ranked path is always decoded"
+    best = max(row["em"] for row in sweep)
+    chosen = min((r for r in sweep if r["em"] >= best - out["tolerance"]),
+                 key=lambda r: (r["weight"], r["k"], r["retriever_weight"]))
+    assert out["rerank"] == {"k": chosen["k"], "weight": chosen["weight"],
+                             "retriever_weight": chosen["retriever_weight"], "kind": "score"}
+    top = sorted(proxy, key=lambda p: (-p["top1"], p["k"], p["weight"], p["retriever_weight"]))[:3]
+    assert all({k: t[k] for k in plain} in [{k: row[k] for k in plain} for row in sweep] for t in top)
+    loose = tune_rerank(model, tok, dataset, retriever, reranker, "cpu", PromptConfig(), prior, ks=(4,),
+                        weights=(0.0, 16.0), tolerance=1.0)
+    assert loose["rerank"]["weight"] == 0.0, "inside the tolerance the weakest use of the head wins"
+
+
+def test_command_line_probe_tune_and_evaluate(tmp_path):
+    """train a run, probe a head, tune the fusion, evaluate: the files and the weight 0 invariant."""
+    from brasa.config import DataConfig
+    from brasa.evaluate import main as evaluate_main
+    from brasa.rerank import main as rerank_main
+    from brasa.train import TrainConfig, train
+
+    data = small_dataset(tmp_path / "data")
+    run = tmp_path / "run"
+    prompt = PromptConfig(max_question_tokens=32, answer_reserve=20, max_facts=3)
+    train(TrainConfig(preset="brasa-4m", data_dir=str(data), out=str(run), steps=4, batch_tokens=512, lr=3e-3,
+                      warmup=2, dropout=0.0, vocab_size=320, block_size=128, device="cpu", compile="off", amp="off",
+                      log_every=2, eval_every=4, ckpt_every=4, index="fields",
+                      data=DataConfig(variants=3, prompt=prompt)))
+    with pytest.raises(ValueError, match="no re-ranking head"):
+        evaluate_main(["--run", str(run), "--device", "cpu", "--splits", "val", "--modes", "open_book_reranked",
+                       "--rerank-weight", "0", "--tag", "x"])
+    rerank_main(["--probe", str(run), "--device", "cpu", "--steps", "6", "--batch", "4", "--k-train", "4",
+                 "--folds", "2", "--eval-n", "6"])
+    with pytest.raises(ValueError, match="reranker setting"):
+        evaluate_main(["--run", str(run), "--device", "cpu", "--splits", "val", "--modes", "open_book_reranked",
+                       "--tag", "x"])
+    evaluate_main(["--run", str(run), "--device", "cpu", "--tune-rerank"])
+    decoding = json.loads((run / "run.json").read_text(encoding="utf-8"))["decoding"]
+    assert decoding["rerank"]["chosen_on"] == "val" and set(decoding["rerank"]) >= {"k", "weight", "kind", "sweep"}
+    assert "prior" not in decoding or decoding["prior"]["kind"], "decoding.prior is left alone"
+    evaluate_main(["--run", str(run), "--device", "cpu", "--splits", "val", "--tag", "inv", "--rerank-weight", "0",
+                   "--rerank-k", "3", "--rerank-retriever-weight", "0",
+                   "--modes", "open_book_ranked,open_book_reranked"])
+    rows = [json.loads(line) for line in (run / "predictions-inv.jsonl").read_text(encoding="utf-8").splitlines()]
+    by = {m: [r["pred"] for r in rows if r["mode"] == m] for m in ("open_book_ranked", "open_book_reranked")}
+    assert by["open_book_ranked"] == by["open_book_reranked"] and by["open_book_ranked"]
+    # the model card: a run without a head has no rerank entries, one with a head discloses it and its setting
+    card_path = run / "model-card.json"
+    evaluate_main(["--run", str(run), "--device", "cpu", "--splits", "val", "--modes", "open_book_ranked"])
+    plain = json.loads(card_path.read_text(encoding="utf-8"))
+    assert "rerank" not in plain["evaluation"]["float32"]["decoding"]
+    assert "open_book_reranked" not in plain["evaluation"]["float32"]["headline"]
+    evaluate_main(["--run", str(run), "--device", "cpu", "--splits", "val",
+                   "--modes", "open_book_ranked,open_book_reranked"])
+    card = json.loads(card_path.read_text(encoding="utf-8"))
+    training = card["training"]["rerank"]
+    assert training["mode"] == "probe" and training["k_train"] == 4 and training["folds"] == 2
+    assert training["sequence"] == ("[BOS] <|q|> question (at most 64 tokens) <|sep|> "
+                                    "fact text (at most 96 tokens) <|sep|>")
+    assert training["teacher"] is None and training["val"]["n"] > 0
+    shipped = card["evaluation"]["float32"]["decoding"]["rerank"]
+    stored = json.loads((run / "run.json").read_text(encoding="utf-8"))["decoding"]["rerank"]
+    assert shipped["chosen_on"] == "val" and shipped["sweep"] == stored["sweep"]
+    assert shipped["proxy_sweep"] == stored["proxy_sweep"]
+    assert {k: shipped[k] for k in ("k", "weight", "retriever_weight", "kind")} == \
+        {k: stored[k] for k in ("k", "weight", "retriever_weight", "kind")}
+    reranked = card["evaluation"]["float32"]["headline"]["open_book_reranked"]["val"]
+    assert {"candidates_hit", "retriever_gold_in_top1", "gold_in_top1", "oos_auc_max_score"} <= set(reranked)
+    # values given on the command line are not "chosen on val", and carry no sweeps
+    evaluate_main(["--run", str(run), "--device", "cpu", "--splits", "val", "--modes", "open_book_reranked",
+                   "--rerank-weight", str(stored["weight"] + 1.0)])
+    by_hand = json.loads(card_path.read_text(encoding="utf-8"))["evaluation"]["float32"]["decoding"]["rerank"]
+    assert by_hand["chosen_on"] is None and by_hand["weight"] == stored["weight"] + 1.0
+    assert by_hand["sweep"] is None and by_hand["proxy_sweep"] is None, "no stale sweeps from the tuned setting"
+
+
+def test_tune_prior_keeps_the_rerank_setting_and_marks_it_stale_when_the_prior_moves():
+    from brasa.evaluate import DEFAULT_PRIOR, merge_tuned_prior
+
+    prior = {"kind": "rank", "weight": 3.0, "fixed": 0.0}
+    rerank = {"k": 4, "weight": 2.0, "retriever_weight": 3.0, "kind": "rank", "sweep": [],
+              "tuned_with_prior": dict(prior)}
+    old = {"prior": dict(prior), "rerank": rerank, "checkpoint": "last", "split": "val"}
+    tuned = {"prior": {"kind": "rank", "weight": 6.0, "fixed": 0.0}, "split": "val", "tolerance": 0.005, "sweep": []}
+    moved = merge_tuned_prior(old, tuned, "last", {"mode": "lexical"})
+    assert moved["prior"]["weight"] == 6.0 and moved["retriever"] == {"mode": "lexical"}
+    assert moved["rerank"]["stale"] is True and "re-run evaluate --tune-rerank" in moved["rerank"]["stale_reason"]
+    assert {k: v for k, v in moved["rerank"].items() if k not in ("stale", "stale_reason")} == rerank
+    assert "stale" not in rerank, "the stored setting is not modified in place"
+    # the same prior again: the setting is untouched, and a stale mark of an earlier change is lifted
+    same = merge_tuned_prior(moved, {**tuned, "prior": dict(prior)}, "last", {})
+    assert same["rerank"] == rerank
+    # a setting that does not say what it was tuned with cannot be trusted
+    unknown = {k: v for k, v in rerank.items() if k != "tuned_with_prior"}
+    legacy = merge_tuned_prior({"rerank": unknown}, tuned, "last", {})
+    assert legacy["rerank"]["stale"] is True
+    # no rerank setting: only the old keys that are not replaced survive, nothing is invented
+    assert "rerank" not in merge_tuned_prior(None, tuned, "last", {})
+    assert merge_tuned_prior({"other": 1}, tuned, "best", {})["other"] == 1
+    assert DEFAULT_PRIOR["weight"] == 0.0
+
+
+def test_tune_rerank_and_tune_prior_in_either_order(tmp_path):
+    import shutil
+
+    from brasa.config import DataConfig
+    from brasa.evaluate import DEFAULT_PRIOR
+    from brasa.evaluate import main as evaluate_main
+    from brasa.export import load_rerank_export
+    from brasa.rerank import main as rerank_main
+    from brasa.train import TrainConfig, train
+
+    data = small_dataset(tmp_path / "data")
+    run = tmp_path / "run"
+    prompt = PromptConfig(max_question_tokens=32, answer_reserve=20, max_facts=3)
+    train(TrainConfig(preset="brasa-4m", data_dir=str(data), out=str(run), steps=4, batch_tokens=512, lr=3e-3,
+                      warmup=2, dropout=0.0, vocab_size=320, block_size=128, device="cpu", compile="off", amp="off",
+                      log_every=2, eval_every=4, ckpt_every=4, index="fields",
+                      data=DataConfig(variants=3, prompt=prompt)))
+    rerank_main(["--probe", str(run), "--device", "cpu", "--steps", "4", "--batch", "4", "--k-train", "4",
+                 "--folds", "2", "--eval-n", "6"])
+    base = ["--device", "cpu"]
+
+    def read(path):
+        return json.loads((path / "run.json").read_text(encoding="utf-8"))
+
+    # order 1: --tune-rerank, then --tune-prior (kept at weight 3 so that the prior differs from the default 0)
+    first = tmp_path / "rerank-first"
+    shutil.copytree(run, first)
+    evaluate_main(["--run", str(first), *base, "--tune-rerank"])
+    setting = read(first)["decoding"]["rerank"]
+    assert setting["tuned_with_prior"] == DEFAULT_PRIOR and setting["checkpoint"] == "last"
+    assert setting["head"]["source"] == "probe" and len(setting["head"]["sha256"]) == 64
+    assert load_rerank_export(first, "last", read(first))["decoding"]["kind"] == setting["kind"]
+    import brasa.evaluate as ev
+
+    real = ev.tune_prior
+    ev.tune_prior = lambda *a, **k: {**real(*a, weights=(3.0,), **k)}
+    try:
+        evaluate_main(["--run", str(first), *base, "--tune-prior", "--prior", "rank"])
+    finally:
+        ev.tune_prior = real
+    after = read(first)["decoding"]
+    assert after["prior"]["weight"] == 3.0 and after["rerank"]["stale"] is True
+    assert {k: after["rerank"][k] for k in ("k", "weight", "kind", "head")} == {k: setting[k] for k in
+                                                                               ("k", "weight", "kind", "head")}
+    with pytest.raises(ValueError, match="stale"):
+        load_rerank_export(first, "last", read(first))
+    evaluate_main(["--run", str(first), *base, "--tune-rerank"])  # re-tuned with the new prior: fresh again
+    fresh = read(first)["decoding"]["rerank"]
+    assert "stale" not in fresh and fresh["tuned_with_prior"] == read(first)["decoding"]["prior"]
+    assert load_rerank_export(first, "last", read(first)) is not None
+
+    # order 2: --tune-prior, then --tune-rerank records that prior and leaves the prior alone
+    second = tmp_path / "prior-first"
+    shutil.copytree(run, second)
+    ev.tune_prior = lambda *a, **k: {**real(*a, weights=(3.0,), **k)}
+    try:
+        evaluate_main(["--run", str(second), *base, "--tune-prior", "--prior", "rank"])
+    finally:
+        ev.tune_prior = real
+    evaluate_main(["--run", str(second), *base, "--tune-rerank"])
+    decoding = read(second)["decoding"]
+    assert decoding["rerank"]["tuned_with_prior"] == decoding["prior"] == {"kind": "rank", "weight": 3.0, "fixed": 0.0}
+    assert "stale" not in decoding["rerank"] and decoding["retriever"]
+    assert load_rerank_export(second, "last", read(second)) is not None

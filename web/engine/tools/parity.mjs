@@ -10,8 +10,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Engine, filterLogits, topTokens } from '../engine.js';
 import { Tokenizer } from '../tokenizer.js';
-import { AnswerTrie, Retriever, queryFeatures } from '../retrieval.js';
-import { buildPrompt } from '../prompt.js';
+import { AnswerTrie, Retriever, queryFeatures, rankingPriors, rerankScore, rerankSelect } from '../retrieval.js';
+import { buildPrompt, rerankPrefix, rerankSuffix } from '../prompt.js';
 
 import { SPECIALS } from '../prompt.js';
 
@@ -23,6 +23,13 @@ const EMBED_TOL = 1e-4, FUSED_TOL = 1e-4;
 
 const toArrayBuffer = (b) => b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
 const sameArray = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
+
+// The options of rerankSelect for one fixture setting (Python names -> JavaScript names).
+const selectOptions = (s) => ({ k: s.k, weight: s.weight, retrieverWeight: s.retriever_weight, kind: s.kind, maxFacts: s.max_facts });
+const sameMap = (map, object) => {
+  const keys = Object.keys(object);
+  return map.size === keys.length && keys.every((id) => map.has(id) && map.get(id) === object[id]);
+};
 
 export async function checkEngine(dir, fmt, wasm) {
   const model = toArrayBuffer(fs.readFileSync(path.join(dir, `model.${fmt}.bin`)));
@@ -109,6 +116,61 @@ export async function checkEngine(dir, fmt, wasm) {
     }
   }
 
+  // the re-ranking head reads "[BOS, Q, question, SEP, fact, SEP]": embedMany (the prefix once, then every
+  // suffix) against the vectors Python computes for the whole sequences
+  if (vec.rerank) {
+    r.maxAbsRerankEmbedDiff = 0;
+    for (const c of vec.rerank) {
+      const got = engine.embedMany(c.prefix, c.suffixes, c.pooling);
+      if (got.length !== c.vectors.length) r.maxAbsRerankEmbedDiff = Infinity;
+      got.forEach((v, n) => {
+        if (v.length !== c.vectors[n].length) r.maxAbsRerankEmbedDiff = Infinity;
+        for (let i = 0; i < v.length; i++) r.maxAbsRerankEmbedDiff = Math.max(r.maxAbsRerankEmbedDiff, Math.abs(v[i] - c.vectors[n][i]));
+      });
+    }
+  }
+
+  // end to end: the candidates embedded by THIS engine, then the head's score and the fusion. Only for the
+  // weights the head was trained against (index.rerank.weights). The score may differ from Python's in the
+  // fifth decimal; the shown facts must be the same, except for facts tied to that precision.
+  if (fixtures.rerank) {
+    const index = JSON.parse(fs.readFileSync(path.join(dir, 'retrieval.json'), 'utf8'));
+    if (index.rerank && index.rerank.weights === fmt) {
+      const tok = new Tokenizer(JSON.parse(fs.readFileSync(path.join(dir, 'tokenizer.json'), 'utf8')));
+      const head = new Retriever(index).rerank;
+      let scores = 0, scoreBad = 0, same = 0, total = 0, bad = 0, maxDiff = 0;
+      for (const c of fixtures.rerank) {
+        const prefix = rerankPrefix(tok, c.q, head);
+        const vectors = engine.embedMany(prefix, c.candidates.map((x) => rerankSuffix(tok, x.text, head)), head.pooling);
+        const got = vectors.map((v) => rerankScore(v, head));
+        got.forEach((g, i) => {
+          const diff = Math.abs(g - c.scores[i]);
+          maxDiff = Math.max(maxDiff, diff);
+          scores++;
+          if (diff > FUSED_TOL) scoreBad++;
+        });
+        for (const s of c.settings) {
+          total++;
+          const shown = rerankSelect(c.candidates, got.slice(0, s.k), selectOptions(s)).shown.map((h) => h.id);
+          if (sameArray(shown, s.shown)) { same++; continue; }
+          // not the same order: acceptable only if every position holds a fact whose fused value (computed
+          // from Python's own scores) is tied with the one Python put there
+          const cand = c.candidates.slice(0, s.k), base = rankingPriors(cand, s.retriever_weight, s.kind);
+          const smax = Math.max(...c.scores.slice(0, s.k));
+          const fused = new Map(cand.map((h, i) => [h.id, (base.get(h.id) ?? 0) + s.weight * (c.scores[i] - smax)]));
+          const tied = shown.length === s.shown.length
+            && shown.every((id, i) => Math.abs(fused.get(id) - fused.get(s.shown[i])) <= 2 * s.weight * FUSED_TOL + 1e-12);
+          if (tied) same++; else bad++;
+        }
+      }
+      r.rerankScores = `${scores - scoreBad}/${scores}`;
+      r.rerankScoreMismatches = scoreBad;
+      r.rerankSelections = `${same}/${total}`;
+      r.rerankSelectionMismatches = bad;
+      r.maxRerankScoreDiff = Number(maxDiff.toExponential(2));
+    }
+  }
+
   // inspection: attention of every layer and head, residual norms, top-5 probabilities
   const ins = vec.inspect;
   engine.reset();
@@ -155,8 +217,10 @@ export async function checkEngine(dir, fmt, wasm) {
     && rowSumDiff <= ATTENTION_TOL && normDiff <= NORM_REL_TOL && r.topIdsIdentical && r.maxTopProbDiff <= PROB_TOL
     && samplingOk === vec.sampling.length && samplingProbDiff <= PROB_TOL
     && (!vec.constrained || r.constrainedIdentical === r.constrainedCases)
-    && (!vec.embed || r.maxAbsEmbedDiff <= EMBED_TOL) && !r.denseScoreMismatches;
+    && (!vec.embed || r.maxAbsEmbedDiff <= EMBED_TOL) && !r.denseScoreMismatches
+    && (!vec.rerank || r.maxAbsRerankEmbedDiff <= EMBED_TOL) && !r.rerankScoreMismatches && !r.rerankSelectionMismatches;
   if (vec.embed) r.maxAbsEmbedDiff = Number(r.maxAbsEmbedDiff.toExponential(2));
+  if (vec.rerank) r.maxAbsRerankEmbedDiff = Number(r.maxAbsRerankEmbedDiff.toExponential(2));
   delete r.embedCases;
   for (const k of ['maxAbsLogitDiff', 'maxAbsAttentionDiff', 'maxAttentionRowSumError', 'maxRelNormDiff', 'maxTopProbDiff', 'maxSamplingProbDiff']) {
     r[k] = Number(r[k].toExponential(2));
@@ -224,6 +288,24 @@ export function checkText(dir) {
     out.dense = { cases: fixtures.dense.length, searches, rankingMismatches: rankBad, scoreMismatches: scoreBad };
   }
 
+  // the head's score and the fusion, given the vectors Python computed: exactly the same scores, the same
+  // facts shown in the same order and the same priors (integer dot products, then identical float64 operations)
+  if (fixtures.rerank) {
+    const head = new Retriever(JSON.parse(fs.readFileSync(path.join(dir, 'retrieval.json'), 'utf8'))).rerank;
+    if (!head) throw new Error('parity.json has rerank cases but retrieval.json has no rerank section');
+    let scores = 0, scoreBad = 0, selections = 0, selectionBad = 0;
+    for (const c of fixtures.rerank) {
+      const got = c.vectors.map((v) => rerankScore(Float32Array.from(v), head));
+      got.forEach((g, i) => { scores++; if (g !== c.scores[i]) { scoreBad++; note('rerank score', c.q); } });
+      for (const s of c.settings) {
+        selections++;
+        const sel = rerankSelect(c.candidates, got.slice(0, s.k), selectOptions(s));
+        if (!sameArray(sel.shown.map((h) => h.id), s.shown) || !sameMap(sel.priors, s.priors)) { selectionBad++; note('rerank selection', [c.q, s.k, s.weight]); }
+      }
+    }
+    out.rerank = { cases: fixtures.rerank.length, scores, scoreMismatches: scoreBad, selections, selectionMismatches: selectionBad };
+  }
+
   if (fixtures.trie) {
     const index = JSON.parse(fs.readFileSync(path.join(dir, 'retrieval.json'), 'utf8'));
     let walks = 0, steps = 0, biasSteps = 0;
@@ -257,7 +339,8 @@ export function checkText(dir) {
   out.ok = !out.tokenizer.mismatches && !out.features.mismatches && !out.prompt.mismatches
     && (!out.retrieval || (!out.retrieval.rankingMismatches && !out.retrieval.scoreMismatches))
     && (!out.trie || !out.trie.mismatches)
-    && (!out.dense || (!out.dense.rankingMismatches && !out.dense.scoreMismatches));
+    && (!out.dense || (!out.dense.rankingMismatches && !out.dense.scoreMismatches))
+    && (!out.rerank || (!out.rerank.scoreMismatches && !out.rerank.selectionMismatches));
   if (examples.length) out.examples = examples;
   return out;
 }
@@ -296,7 +379,8 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(im
     for (const [name, r] of Object.entries(report.engine)) {
       console.log(`${name.padEnd(14)} ${r.ok ? 'ok  ' : 'FAIL'} max|dlogit| ${r.maxAbsLogitDiff} (max|logit| ${r.maxAbsLogit})  greedy ${r.greedyIdentical}  `
         + `${r.constrainedIdentical ? `constrained ${r.constrainedIdentical}${r.constrainedWithPrior ? ` (${r.constrainedWithPrior} with a prior)` : ''}  ` : ''}attention ${r.maxAbsAttentionDiff}  norms ${r.maxRelNormDiff}  sampling ${r.samplingIdentical}`
-        + `${r.maxAbsEmbedDiff !== undefined ? `  embed ${r.maxAbsEmbedDiff}` : ''}${r.denseSearches ? `  fused search ${r.denseSearches} (max|dscore| ${r.maxDenseScoreDiff})` : ''}`);
+        + `${r.maxAbsEmbedDiff !== undefined ? `  embed ${r.maxAbsEmbedDiff}` : ''}${r.denseSearches ? `  fused search ${r.denseSearches} (max|dscore| ${r.maxDenseScoreDiff})` : ''}`
+        + `${r.maxAbsRerankEmbedDiff !== undefined ? `  rerank embed ${r.maxAbsRerankEmbedDiff}` : ''}${r.rerankScores ? `  rerank scores ${r.rerankScores} selections ${r.rerankSelections} (max|dscore| ${r.maxRerankScoreDiff})` : ''}`);
     }
     if (report.text) {
       const t = report.text;
@@ -310,6 +394,10 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(im
       if (t.dense) {
         console.log(`dense retrieval ${t.dense.rankingMismatches || t.dense.scoreMismatches ? 'FAIL' : 'ok '} ${t.dense.cases} questions, `
           + `${t.dense.searches} fused searches, ${t.dense.rankingMismatches} ranking mismatches, ${t.dense.scoreMismatches} score mismatches`);
+      }
+      if (t.rerank) {
+        console.log(`rerank         ${t.rerank.scoreMismatches || t.rerank.selectionMismatches ? 'FAIL' : 'ok  '} ${t.rerank.cases} questions, `
+          + `${t.rerank.scores} scores (${t.rerank.scoreMismatches} mismatches), ${t.rerank.selections} selections (${t.rerank.selectionMismatches} mismatches)`);
       }
       console.log(`prompt         ${t.prompt.mismatches ? 'FAIL' : 'ok  '} ${t.prompt.cases} cases, ${t.prompt.mismatches} mismatches`);
       for (const e of t.examples || []) console.log('  ' + e);

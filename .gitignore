@@ -24,6 +24,9 @@ web/node_modules/
 .env*
 !.env.example
 
+# Local tool output (a knowledge graph of the code, rebuilt on demand)
+graphify-out/
+
 # OS / editors
 .DS_Store
 .idea/

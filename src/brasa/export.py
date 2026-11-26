@@ -9,10 +9,13 @@ Files written to --out:
     tokenizer.json    the BPE merges and special tokens (also embedded in the model header)
     retrieval.json    the BM25 index over the knowledge base; for a run that also ranks the facts with its
                       own hidden states (train --retrieval-weight), plus one int8 vector per fact computed
-                      with the weights of the default model file ("dense")
+                      with the weights of the default model file ("dense"); for a run with a tuned re-ranking head
+                      (brasa.rerank, train --rerank-weight, evaluate --tune-rerank), also its "rerank" section
+                      (the head as int16 plus one scale, how many facts it scores and how its scores are fused)
     testvec.<fmt>.json  prompts, logits, greedy continuations (free and constrained to the knowledge base),
                         attention and sampling fixtures and pooled text vectors computed by PyTorch with
-                        the weights exactly as the engine sees them after de-quantisation
+                        the weights exactly as the engine sees them after de-quantisation (with a rerank
+                        section: the vectors of (question, fact) sequences the head scores)
     parity.json       tokenizer, retrieval and prompt fixtures computed by the Python reference (fixtures.py)
     manifest.json     configuration, prompt format, sizes (raw / gzip / brotli) and SHA-256 of every file
 
@@ -269,6 +272,60 @@ def embed_vectors(model: GPT, tok: BPETokenizer, questions: list[str], facts: li
     return cases
 
 
+RERANK_KEYS = ("weight", "retriever_weight", "kind")
+
+
+def rerank_section(rerank: dict) -> dict:
+    """The retrieval.json "rerank" section of rerank = {"head": (w, b), "config": {...}, "decoding": {...}}:
+    config has pooling / max_question_tokens / max_fact_tokens (what brasa.rerank.RerankConfig calls them;
+    missing keys take its defaults); decoding has k (default 4), weight, retriever_weight and kind."""
+    from .rerank import RerankConfig
+    from .retrieval import pack_rerank
+
+    weight, bias = rerank["head"]
+    saved = rerank.get("config") or {}
+    cfg = RerankConfig(**{k: v for k, v in saved.items() if k in RerankConfig.__dataclass_fields__})
+    decoding = rerank["decoding"]
+    return pack_rerank(np.asarray(weight, dtype=np.float64), float(bias), pooling=cfg.pooling,
+                       max_question_tokens=cfg.max_question_tokens, max_fact_tokens=cfg.max_fact_tokens,
+                       k=int(decoding.get("k", 4)), decoding={key: decoding[key] for key in RERANK_KEYS})
+
+
+def _rerank_config(section: dict):
+    from .rerank import RerankConfig
+
+    return RerankConfig(pooling=section["pooling"], max_question_tokens=section["max_question_tokens"],
+                        max_fact_tokens=section["max_fact_tokens"])
+
+
+def rerank_embedder(model: GPT, tok: BPETokenizer, section: dict):
+    """embedder(question, texts) -> the vector of every "[BOS, Q, question, SEP, text, SEP]" sequence as the
+    Python encoder computes it with `model`: what the re-ranking head scores (fixtures.build_parity)."""
+    from .encoder import embed
+    from .rerank import rerank_ids
+
+    cfg, pad = _rerank_config(section), tok.special_ids[PAD]
+    model = model.eval().float().cpu()
+
+    def embedder(question: str, texts: list[str]) -> list[list[float]]:
+        with torch.no_grad():
+            vectors = embed(model, [rerank_ids(tok, question, t, cfg) for t in texts], pad, "cpu", cfg.pooling)
+        return [[float(v) for v in vector] for vector in vectors]
+
+    return embedder
+
+
+def rerank_vectors(model: GPT, tok: BPETokenizer, questions: list[str], facts: list[str], section: dict) -> list[dict]:
+    """For Engine.embedMany: per question, the shared prefix, the suffix of every fact and the unit vector the
+    Python encoder gives the whole sequence (prefix + suffix) with the weights of `model`."""
+    from .rerank import rerank_prefix, rerank_suffix
+
+    cfg = _rerank_config(section)
+    embedder = rerank_embedder(model, tok, section)
+    return [{"prefix": rerank_prefix(tok, q, cfg), "suffixes": [rerank_suffix(tok, f, cfg) for f in facts],
+             "pooling": cfg.pooling, "vectors": embedder(q, facts)} for q in questions]
+
+
 def default_prompts(tok: BPETokenizer, dataset, retriever, block_size: int, prompt_cfg: PromptConfig,
                     n: int = 8) -> tuple[list[list[int]], list[str]]:
     """Real prompts for the test vectors: test questions, alternating open-book and closed-book."""
@@ -329,7 +386,7 @@ def size_report(paths: list[Path], brotli: bool = True) -> dict[str, dict]:
 def export_model(model: GPT, tok: BPETokenizer, out: str | Path, prompts: list[list[int]],
                  texts: list[str] | None = None, prompt_cfg: PromptConfig | None = None, name: str = "brasa",
                  formats=FORMATS, retriever=None, dataset=None, brotli: bool = True,
-                 dense: dict | None = None, prior: dict | None = None) -> dict:
+                 dense: dict | None = None, prior: dict | None = None, rerank: dict | None = None) -> dict:
     """Write the model files, test vectors, tokenizer, retrieval index, parity fixtures and manifest.
 
     Returns the manifest. `dataset` only adds real questions to the parity fixtures. dense = {"weight",
@@ -337,7 +394,12 @@ def export_model(model: GPT, tok: BPETokenizer, out: str | Path, prompts: list[l
     vector per fact, computed with the weights of the default model file, the ones the browser embeds the
     question with. prior = {"kind", "weight", "fixed"} (chosen on validation: evaluate --tune-prior) is
     written into the index ("answers" -> "prior"): how much the retriever's ranking weighs when the model
-    chooses among the retrieved facts, the default of the browser session."""
+    chooses among the retrieved facts, the default of the browser session. rerank = {"head": (w, b),
+    "config": {...}, "decoding": {"k", "weight", "retriever_weight", "kind"}} (a head trained by brasa.rerank or
+    train --rerank-weight, its setting chosen on validation) writes index["rerank"] (rerank_section, plus
+    "weights": the format the head was trained against, the default model file), the manifest's "rerank" (the
+    same without the weights of the head) and testvec.<fmt>.json["rerank"]; parity.json gets the "rerank"
+    cases. Without it nothing of this is written: the export is what it was before."""
     from .encoder import MAX_TOKENS, embed, fact_ids, question_ids
 
     out = Path(out)
@@ -362,6 +424,12 @@ def export_model(model: GPT, tok: BPETokenizer, out: str | Path, prompts: list[l
             with torch.no_grad():
                 return embed(shipped, [question_ids(tok, question)], pad, "cpu", pooling)[0].numpy()
 
+    rerank_info = None
+    if rerank is not None:
+        if retriever is None:
+            raise ValueError("a re-ranking head ships in the retrieval index: pass the retriever too")
+        rerank_info = {**rerank_section(rerank), "weights": default_fmt}
+        retriever = Bm25Retriever({**retriever.index, "rerank": rerank_info})
     if prior and retriever is not None and (prior.get("weight") or prior.get("fixed")):
         answers = {**retriever.index.get("answers", {}), "prior": {k: prior[k] for k in ("kind", "weight", "fixed")}}
         retriever = Bm25Retriever({**retriever.index, "answers": answers})
@@ -377,6 +445,8 @@ def export_model(model: GPT, tok: BPETokenizer, out: str | Path, prompts: list[l
         if retriever is not None:
             vec["constrained"] = constrained_vectors(loaded[fmt], tok, prompts, retriever.index,
                                                      prompt_cfg.answer_reserve)
+        if rerank_info is not None:
+            vec["rerank"] = rerank_vectors(loaded[fmt], tok, questions, facts, rerank_info)
         (out / f"testvec.{fmt}.json").write_text(json.dumps({"format": fmt, **vec}), encoding="utf-8")
         logits = np.array([c["last_logits"] for c in vec["cases"] if "last_logits" in c])
         same = sum(a["greedy"] == b["greedy"] for a, b in zip(vec["cases"], reference["cases"], strict=True))
@@ -392,7 +462,9 @@ def export_model(model: GPT, tok: BPETokenizer, out: str | Path, prompts: list[l
     if retriever is not None:
         retriever.save(out / "retrieval.json")
         written.append(out / "retrieval.json")
-    parity_fixtures = build_parity(tok, retriever, dataset, model.cfg.block_size, prompt_cfg, embedder=embedder)
+    reranker_embed = rerank_embedder(loaded[default_fmt], tok, rerank_info) if rerank_info is not None else None
+    parity_fixtures = build_parity(tok, retriever, dataset, model.cfg.block_size, prompt_cfg, embedder=embedder,
+                                   reranker_embed=reranker_embed)
     (out / "parity.json").write_text(json.dumps(parity_fixtures, ensure_ascii=False), encoding="utf-8")
     written.append(out / "parity.json")
 
@@ -406,6 +478,8 @@ def export_model(model: GPT, tok: BPETokenizer, out: str | Path, prompts: list[l
     }
     if embedder is not None:  # how the facts are ranked next to BM25 (the vectors are in retrieval.json)
         manifest["dense_retrieval"] = {k: v for k, v in retriever.index["dense"].items() if k != "vectors"}
+    if rerank_info is not None:  # the head itself is in retrieval.json only
+        manifest["rerank"] = {k: v for k, v in rerank_info.items() if k != "weight"}
     if retriever is not None and retriever.index.get("answers", {}).get("prior"):
         manifest["decoding_prior"] = retriever.index["answers"]["prior"]
     (out / "manifest.json").write_text(json.dumps(manifest, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -414,19 +488,31 @@ def export_model(model: GPT, tok: BPETokenizer, out: str | Path, prompts: list[l
 
 def evaluate_formats(model: GPT, tok: BPETokenizer, dataset, retriever, device, prompt_cfg: PromptConfig,
                      formats=FORMATS, splits=("val", "test"), seed: int = 0, modes=None, run_info: dict | None = None,
-                     retriever_mode: str = "auto", prior: dict | None = None) -> dict:
+                     retriever_mode: str = "auto", prior: dict | None = None, rerank: dict | None = None) -> dict:
     """Run the evaluation protocol on the de-quantised weights of every format.
 
     A run that also ranks the facts (train --retrieval-weight) retrieves with the weights under test, so a
     quantised model is measured with its own, quantised, ranking.
+    rerank = {"head": ..., "config": ..., "decoding": ...} (export_model) lets open_book_reranked be one of the
+    modes: every model is read with the head as it ships (int16 plus one scale), so the quantised weights are
+    measured with their own scores.
     Returns {label: {"headline", "full", "answers_identical_to_float32", "changed_examples"}}."""
     from .evaluate import MODES, evaluate_model, headline, retriever_for
+
+    section = rerank_section(rerank) if rerank is not None and "open_book_reranked" in (modes or ()) else None
 
     def run(m: GPT):
         m = m.to(device)
         used, _ = retriever_for(run_info or {}, retriever, m, tok, device, retriever_mode)
+        extra = {}
+        if section is not None:
+            from .rerank import Reranker
+            from .retrieval import decode_rerank
+
+            extra = {"reranker": Reranker(m, tok, decode_rerank(section), device),
+                     "rerank": {"k": section["k"], **section["decoding"]}}
         return evaluate_model(m, tok, dataset, used, device, prompt_cfg, splits=splits, seed=seed,
-                              modes=modes or MODES, prior=prior)
+                              modes=modes or MODES, prior=prior, **extra)
 
     _, ref_rows = run(model)
     out = {}
@@ -441,6 +527,50 @@ def evaluate_formats(model: GPT, tok: BPETokenizer, dataset, retriever, device, 
             "answers_identical_to_float32": f"{same}/{len(rows)}", "changed_examples": changed[:5],
         }
     return out
+
+
+def load_rerank_export(run_dir: Path, checkpoint: str, run: dict) -> dict | None:
+    """What export_model's `rerank` needs for a run, or None when the run has no setting chosen on validation
+    (run.json "decoding" -> "rerank", written by evaluate --tune-rerank). A setting without a head file is an
+    error: it would silently ship a different export than the one that was tuned. So is a setting that is not
+    the one of what would be shipped: marked stale (--tune-prior changed the prior it was tuned with), tuned with
+    another prior than the run's decoding prior, on another checkpoint, or with another head (source or sha256 of
+    its weights); and one that records none of this. The remedy is to re-run evaluate --tune-rerank."""
+    from .evaluate import DEFAULT_PRIOR, PRIOR_FIELDS
+    from .rerank import load_rerank_head_info
+
+    chosen = (run.get("decoding") or {}).get("rerank")
+    if not chosen:
+        return None
+    redo = f"re-run `python -m brasa.evaluate --run {run_dir} --tune-rerank`"
+    if chosen.get("stale"):
+        raise ValueError(f"{run_dir / 'run.json'}: the re-ranking setting is stale "
+                         f"({chosen.get('stale_reason') or 'the decoding prior changed'}); {redo}, or export with "
+                         "--no-rerank")
+    recorded = chosen.get("head") or {}
+    if not (recorded.get("source") and recorded.get("sha256") and chosen.get("checkpoint")
+            and chosen.get("tuned_with_prior")):
+        raise ValueError(f"{run_dir / 'run.json'}: the re-ranking setting does not record the head, checkpoint and "
+                         f"prior it was tuned with, so it cannot be checked against what is shipped; {redo}")
+    if chosen["checkpoint"] != checkpoint:
+        raise ValueError(f"the re-ranking setting was tuned on checkpoint '{chosen['checkpoint']}' but this export "
+                         f"is of '{checkpoint}': export that checkpoint or {redo}")
+    prior = {**DEFAULT_PRIOR, **((run.get("decoding") or {}).get("prior") or {})}
+    if chosen["tuned_with_prior"] != {key: prior[key] for key in PRIOR_FIELDS}:
+        raise ValueError(f"the re-ranking setting was tuned with the prior {json.dumps(chosen['tuned_with_prior'])} "
+                         f"but the run's decoding prior is {json.dumps({k: prior[k] for k in PRIOR_FIELDS})}; {redo}")
+    loaded = load_rerank_head_info(run_dir, checkpoint, recorded["source"])
+    if loaded is None:
+        ckpt, probe = run_dir / f"ckpt_{checkpoint}.pt", run_dir / "rerank_head.pt"
+        raise ValueError(f"{run_dir / 'run.json'} has a re-ranking setting but there is no head to ship: expected "
+                         f"'rerank_head' in {ckpt} or {probe} (or export with --no-rerank)")
+    if loaded["sha256"] != recorded["sha256"]:
+        raise ValueError(f"the {loaded['source']} re-ranking head to ship (sha256 {loaded['sha256'][:12]}) is not "
+                         f"the one the setting was tuned with ({recorded['sha256'][:12]}): it was trained again "
+                         f"since; {redo}")
+    head, config = loaded["head"], loaded["config"]
+    return {"head": (head.weight.detach().cpu().double().numpy(), float(head.bias.detach())), "config": config,
+            "decoding": {"k": chosen.get("k", 4), **{key: chosen[key] for key in RERANK_KEYS}}}
 
 
 def main(argv=None) -> None:
@@ -461,6 +591,8 @@ def main(argv=None) -> None:
                     help="comma separated evaluation modes for the exported weights (default: those of brasa.evaluate)")
     ap.add_argument("--retriever", default="auto", choices=["auto", "lexical"],
                     help="as in brasa.evaluate: auto fuses BM25 with the run's own ranking when it has one")
+    ap.add_argument("--no-rerank", action="store_true",
+                    help="leave the re-ranking head out even if the run has one and a setting chosen on validation")
     ap.add_argument("--device", default="auto", help="device for the evaluation")
     ap.add_argument("--model-card", help="model card to update (default: <run>/model-card.json)")
     args = ap.parse_args(argv)
@@ -477,8 +609,13 @@ def main(argv=None) -> None:
     dense = ({"weight": learned["weight"], "pooling": learned["pooling"]}
              if args.retriever == "auto" and learned.get("weight") is not None else None)
     prior = (run.get("decoding") or {}).get("prior")
+    rerank = None if args.no_rerank else load_rerank_export(run_dir, args.checkpoint, run)
     manifest = export_model(model, tok, out, prompts, texts, prompt_cfg, run["preset"], formats, retriever, dataset,
-                            brotli=not args.no_brotli, dense=dense, prior=prior)
+                            brotli=not args.no_brotli, dense=dense, prior=prior, rerank=rerank)
+    if manifest.get("rerank"):
+        r = manifest["rerank"]
+        print(f"re-ranking head: scores the {r['k']} best facts, fused with {json.dumps(r['decoding'])} "
+              f"({r['pooling']} pooling, {r['dim']} int16 weights from the {r['weights']} weights)")
     if manifest.get("decoding_prior"):
         print(f"decoding prior (the retriever's ranking in the answer): {json.dumps(manifest['decoding_prior'])}")
     if dense:
@@ -499,7 +636,7 @@ def main(argv=None) -> None:
         evaluated = evaluate_formats(model, tok, dataset, retriever, device, prompt_cfg, formats,
                                      tuple(args.eval_splits.split(",")), run["train_config"]["seed"],
                                      modes=tuple(args.eval_modes.split(",")) if args.eval_modes else None,
-                                     run_info=run, retriever_mode=args.retriever, prior=prior)
+                                     run_info=run, retriever_mode=args.retriever, prior=prior, rerank=rerank)
         sections["evaluation"] = evaluated
         for label, e in evaluated.items():
             test = {mode: per.get("test") for mode, per in e["headline"].items()}

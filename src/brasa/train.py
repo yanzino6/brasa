@@ -39,7 +39,17 @@ import numpy as np
 import torch
 
 from .config import DEFAULT_BLOCK_SIZE, DEFAULT_VOCAB_SIZE, PAD, PRESETS, DataConfig, GPTConfig, PromptConfig, preset
-from .data import BatchSampler, Example, build_examples, fold_retrievers, load_dataset, tokenizer_texts
+from .data import (
+    KINDS,
+    BatchSampler,
+    Example,
+    build_examples,
+    fold_retrievers,
+    load_dataset,
+    parse_kind_weights,
+    tokenizer_texts,
+)
+from .distill import load_teacher
 from .model import GPT
 from .retrieval import LAYOUTS, Bm25Retriever
 from .tokenizer import BPETokenizer
@@ -75,6 +85,29 @@ class TrainConfig:
     retrieval_temperature: float = 0.05
     retrieval_pooling: str = "mean"
     retrieval_mined_negatives: int = 0  # per question, facts mined for it with the BM25 index (encoder.mine_negatives)
+    # Teacher distillation of the learned ranking (distill.py, scripts/teacher.py; needs retrieval_weight > 0): a
+    # teacher directory with soft scores for the training questions. Each contrastive question gets its
+    # `distill_k` best teacher facts (not gold) as extra documents and distill_weight x KL(teacher softmax at
+    # `distill_teacher_temp` || student softmax at `distill_temp`, default the retrieval temperature) over {its gold
+    # document, those facts}, inside the retrieval term. Questions without teacher scores keep the plain loss.
+    distill_from: str | None = None
+    distill_weight: float = 1.0
+    distill_temp: float | None = None
+    distill_k: int = 8
+    distill_teacher_temp: float = 0.05
+    # A re-ranking head on the same network (rerank.py): the cross-encoder score of "question <sep> fact", trained
+    # jointly (weight of its listwise loss added to every step, 0 = off) on `rerank_batch` (question, gold fact)
+    # rows of `rerank_k` candidates each: the negatives come from `rerank_negatives` (cross-fitted BM25 top facts
+    # of `rerank_folds` folds, same-topic siblings, a teacher's best facts), plus a null column when `rerank_null`.
+    # The teacher is `rerank_teacher`, else the one of --distill-from; none = no teacher negatives.
+    rerank_weight: float = 0.0
+    rerank_batch: int = 16
+    rerank_k: int = 8
+    rerank_negatives: str = "folds:4,siblings:2,teacher:1"
+    rerank_folds: int = 5
+    rerank_null: bool = True
+    rerank_pooling: str = "last"
+    rerank_teacher: str | None = None
     # Training (and validation) contexts ranked by the fused retriever of ANOTHER run: a brasa.train run with
     # --retrieval-weight or a brasa.encoder run. A model that will be asked with facts ranked by BM25 + its own
     # hidden states should not be trained on BM25 contexts only: the facts that come with an out-of-scope
@@ -110,11 +143,15 @@ def lr_at(step: int, cfg: TrainConfig, base_lr: float) -> float:
     return base_lr * (cfg.min_lr_ratio + (1 - cfg.min_lr_ratio) * 0.5 * (1 + math.cos(math.pi * t)))
 
 
-def make_optimizer(model: GPT, cfg: TrainConfig, lr: float) -> torch.optim.AdamW:
-    """AdamW with weight decay on the matrices only (not on the RMSNorm gains)."""
+def make_optimizer(model: GPT, cfg: TrainConfig, lr: float, extra=None) -> torch.optim.AdamW:
+    """AdamW with weight decay on the matrices only (not on the RMSNorm gains). `extra`: parameters outside the
+    network (the re-ranking head) as a third group, without weight decay: the scale of its weights is the
+    temperature of its softmax."""
     decay = [p for p in model.parameters() if p.dim() >= 2]
     no_decay = [p for p in model.parameters() if p.dim() < 2]
     groups = [{"params": decay, "weight_decay": cfg.weight_decay}, {"params": no_decay, "weight_decay": 0.0}]
+    if extra is not None:
+        groups.append({"params": list(extra), "weight_decay": 0.0})
     return torch.optim.AdamW(groups, lr=lr, betas=(cfg.beta1, cfg.beta2))
 
 
@@ -174,12 +211,13 @@ def make_scaler(device: torch.device, amp: str) -> torch.amp.GradScaler:
 
 
 def optimizer_step(model: GPT, opt: torch.optim.Optimizer, scaler: torch.amp.GradScaler, loss: torch.Tensor,
-                   grad_clip: float) -> None:
-    """One update: scaled backward pass, gradients unscaled and clipped, step (skipped if they overflowed)."""
+                   grad_clip: float, params=None) -> None:
+    """One update: scaled backward pass, gradients unscaled and clipped, step (skipped if they overflowed).
+    `params`: what the clip covers (default the model's; the re-ranking head's are added by the caller)."""
     opt.zero_grad(set_to_none=True)
     scaler.scale(loss).backward()
     scaler.unscale_(opt)
-    torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+    torch.nn.utils.clip_grad_norm_(model.parameters() if params is None else params, grad_clip)
     scaler.step(opt)
     scaler.update()
 
@@ -196,6 +234,29 @@ def finite_state(state: dict, where: str | Path) -> dict:
         if torch.is_floating_point(tensor) and not bool(torch.isfinite(tensor).all()):
             raise ValueError(f"{where}: weights are not finite ({name}); the run that wrote it diverged")
     return state
+
+
+def resume_mismatches(saved: dict, cfg: TrainConfig, saved_teachers: dict | None = None,
+                      teachers: dict | None = None) -> list[str]:
+    """What differs, for the settings that shape the loss or the data a resumed run goes on with: every distill_*
+    and rerank_* key of the config, data.kind_weights, and the sha256 of each teacher's scores when the checkpoint
+    recorded it ("distill", "rerank"). A key the checkpoint does not have counts as the TrainConfig default (an
+    older checkpoint). Empty when the resume is consistent."""
+    now = asdict(cfg)
+    default = asdict(TrainConfig())
+    bad = []
+    for key in sorted(k for k in now if k.startswith(("distill_", "rerank_"))):
+        before = saved.get(key, default[key])
+        if before != now[key]:
+            bad.append(f"{key} ({before!r} -> {now[key]!r})")
+    before = (saved.get("data") or {}).get("kind_weights", default["data"]["kind_weights"])
+    if before != now["data"]["kind_weights"]:
+        bad.append(f"data.kind_weights ({before!r} -> {now['data']['kind_weights']!r})")
+    for name, sha in (saved_teachers or {}).items():
+        current = (teachers or {}).get(name)
+        if sha is not None and current != sha:
+            bad.append(f"{name} teacher scores_sha256 ({sha} -> {current})")
+    return bad
 
 
 def save_checkpoint(path: Path, **payload) -> None:
@@ -242,11 +303,43 @@ def context_retriever(source: str | Path, lexical: Bm25Retriever, device) -> tup
     return retriever, {**info, "run": str(source)}
 
 
+def rerank_config(cfg: TrainConfig, prompt: PromptConfig):
+    """The rerank.RerankConfig of a run, after checking the flags. The sequence is [BOS, Q, question (<= 64 tokens),
+    SEP, fact (<= 96 tokens), SEP]; a context too short for that shrinks the question and then the fact."""
+    from .encoder import POOLINGS
+    from .rerank import RerankConfig, negative_quotas
+
+    if cfg.rerank_weight < 0 or cfg.rerank_batch < 1 or cfg.rerank_k < 2 or cfg.rerank_folds < 2:
+        raise ValueError("--rerank-weight must not be negative, --rerank-batch at least 1, --rerank-k at least 2 "
+                         "and --rerank-folds at least 2")
+    if cfg.rerank_pooling not in POOLINGS:
+        raise ValueError(f"unknown --rerank-pooling {cfg.rerank_pooling!r}; choose from {POOLINGS}")
+    negative_quotas(cfg.rerank_negatives)  # a bad spec fails now, not at step 0
+    rr = RerankConfig(k_train=cfg.rerank_k, batch=cfg.rerank_batch, folds=cfg.rerank_folds,
+                      negatives=cfg.rerank_negatives, null=cfg.rerank_null, pooling=cfg.rerank_pooling, seed=cfg.seed)
+    if 3 + rr.max_question_tokens + rr.max_fact_tokens > cfg.block_size:
+        rr.max_question_tokens = min(rr.max_question_tokens, prompt.max_question_tokens)
+        rr.max_fact_tokens = min(rr.max_fact_tokens, cfg.block_size - 3 - rr.max_question_tokens)
+        if rr.max_fact_tokens < 8:
+            raise ValueError(f"block_size {cfg.block_size} is too short for a re-ranking sequence")
+    return rr
+
+
+def rerank_teacher_info(teacher, cfg: TrainConfig) -> dict | None:
+    """The teacher of the rerank negatives as run.json and the model card disclose it (never shipped)."""
+    if teacher is None:
+        return None
+    source = "--rerank-teacher" if cfg.rerank_teacher else "--distill-from"
+    return {**teacher.provenance(), "source": source, "shipped": False}
+
+
 def train(cfg: TrainConfig) -> dict:
     prompt = cfg.data.prompt
     if cfg.block_size < prompt.max_question_tokens + prompt.answer_reserve + 3:
         raise ValueError(f"block_size {cfg.block_size} cannot hold a question of {prompt.max_question_tokens} tokens, "
                          f"an answer of {prompt.answer_reserve} and the 3 control tokens: no fact would ever fit")
+    if cfg.rerank_weight < 0:
+        raise ValueError("--rerank-weight must not be negative")
     out = Path(cfg.out)
     out.mkdir(parents=True, exist_ok=True)
     device = pick_device(cfg.device)
@@ -287,23 +380,57 @@ def train(cfg: TrainConfig) -> dict:
     val_closed = [e for e in val_examples if not e.open_book]
     pad_id = tok.special_ids[PAD]
     sampler = BatchSampler(examples, cfg.block_size, cfg.batch_tokens, pad_id, cfg.seed, cfg.data.prompt_loss_weight)
-    dense = None
+    dense = teacher = None
     if cfg.retrieval_weight > 0:  # imported here: encoder.py builds on this module
         from . import encoder as enc
         dense = enc.EncoderConfig(batch=cfg.retrieval_batch, seed=cfg.seed, temperature=cfg.retrieval_temperature,
-                                  pooling=cfg.retrieval_pooling, mined_negatives=cfg.retrieval_mined_negatives)
+                                  pooling=cfg.retrieval_pooling, mined_negatives=cfg.retrieval_mined_negatives,
+                                  distill_k=cfg.distill_k if cfg.distill_from else 0)
         if dense.pooling not in enc.POOLINGS:
             raise ValueError(f"unknown --retrieval-pooling {dense.pooling!r}; choose from {enc.POOLINGS}")
         pairs, siblings = enc.training_pairs(dataset), enc.same_topic(dataset)
         mined = enc.mine_negatives(dataset, retriever, dense.mined_top) if dense.mined_negatives > 0 else None
+        if cfg.distill_from:
+            if cfg.distill_k < 1 or cfg.distill_weight < 0:
+                raise ValueError("--distill-k must be at least 1 and --distill-weight not negative")
+            if cfg.distill_teacher_temp <= 0 or (cfg.distill_temp is not None and cfg.distill_temp <= 0):
+                raise ValueError("--distill-temp and --distill-teacher-temp must be positive")
+            teacher = load_teacher(cfg.distill_from, dataset)
+            if not teacher.coverage["questions"]:
+                raise ValueError(f"{cfg.distill_from} has scores for none of the training questions of {cfg.data_dir}")
+    elif cfg.distill_from:
+        raise ValueError("--distill-from needs --retrieval-weight > 0: it distils the learned ranking")
     prep_seconds = time.time() - t0
+
+    # ---- the re-ranking head: candidate pools (cross-fitted BM25, siblings, teacher), built once
+    rr_cfg = rr_rows = rr_pools = rr_teacher = None
+    rr_prep_seconds = 0.0
+    if cfg.rerank_weight > 0:  # imported here: rerank.py builds on encoder.py, which builds on this module
+        from . import rerank as rr
+
+        rr_cfg = rerank_config(cfg, prompt)
+        t1 = time.time()
+        if cfg.rerank_teacher and cfg.rerank_teacher != cfg.distill_from:
+            rr_teacher = load_teacher(cfg.rerank_teacher, dataset)
+            if not rr_teacher.coverage["questions"]:
+                raise ValueError(f"{cfg.rerank_teacher} has scores for none of the training questions "
+                                 f"of {cfg.data_dir}")
+        else:
+            rr_teacher = teacher  # --distill-from's, or None
+        reuse = folds if folds is not None and cfg.data.context_folds == cfg.rerank_folds else None
+        rr_pools = rr.candidate_pools(dataset, rr_cfg, cfg.index, rr_teacher, reuse)
+        rr_rows = rr.rerank_rows(dataset)
+        rr_prep_seconds = round(time.time() - t1, 1)
 
     # ---- model, optimiser
     model = GPT(preset(cfg.preset, vocab_size=tok.vocab_size, block_size=cfg.block_size, dropout=cfg.dropout))
     model.to(device)
-    opt = make_optimizer(model, cfg, base_lr)
+    head = rr.RerankHead(model.cfg.d_model).to(device) if rr_cfg else None
+    opt = make_optimizer(model, cfg, base_lr, extra=head.parameters() if head else None)
+    clip_params = list(model.parameters()) + (list(head.parameters()) if head else [])
     if cfg.select not in ("em", "loss"):
         raise ValueError(f"unknown --select {cfg.select!r}; choose em or loss")
+    teacher_sha256 = {name: t.scores_sha256 for name, t in (("distill", teacher), ("rerank", rr_teacher)) if t}
     start_step, best_val, elapsed, tokens_seen = 0, float("inf"), 0.0, 0
     best_score = (-1.0, float("-inf"))  # (validation exact match, -loss); "loss" only compares the second
     init = None
@@ -313,7 +440,19 @@ def train(cfg: TrainConfig) -> dict:
         model.load_state_dict(finite_state(state, init["checkpoint"]))
     if resuming:
         ckpt = torch.load(last, map_location="cpu", weights_only=False)
+        had_head = float((ckpt.get("train_config") or {}).get("rerank_weight", 0.0)) > 0
+        if had_head != (head is not None):
+            raise ValueError(f"{last} was written {'with' if had_head else 'without'} a re-ranking head "
+                             f"(--rerank-weight {'> 0' if had_head else '0'}) and this run is not: "
+                             "resume with the same --rerank-weight setting")
+        differs = resume_mismatches(ckpt.get("train_config") or {}, cfg, ckpt.get("teacher_sha256"), teacher_sha256)
+        if differs:
+            raise ValueError(f"{last} was written with other settings than this run: {'; '.join(differs)}. Resume "
+                             "with the same distill_*/rerank_* settings, kind weights and teacher scores (or start "
+                             "a new run directory)")
         model.load_state_dict(ckpt["model"])
+        if head is not None:
+            head.load_state_dict(ckpt["rerank_head"])
         opt.load_state_dict(ckpt["optimizer"])
         start_step, best_val = ckpt["step"], ckpt["best_val"]
         best_score = tuple(ckpt.get("best_score", best_score))
@@ -333,6 +472,14 @@ def train(cfg: TrainConfig) -> dict:
         "compile": use_compile, "amp": amp, "lr": base_lr, "resumed_from_step": start_step if resuming else None,
         "init_from": init if init is not None else (cfg.init_from and init_info(cfg.init_from)),
         "contexts_from": contexts_info,
+        **({"rerank": {"weight": cfg.rerank_weight, "config": asdict(rr_cfg), "prep_seconds": rr_prep_seconds,
+                       "teacher": rerank_teacher_info(rr_teacher, cfg)}} if rr_cfg else {}),
+        **({"distillation": {
+            "weight": cfg.distill_weight, "k": cfg.distill_k, "teacher_temperature": cfg.distill_teacher_temp,
+            "student_temperature": cfg.distill_temp or cfg.retrieval_temperature,
+            "candidates": "gold document + the question's own teacher top-k facts (never gold), per question",
+            "teacher": teacher.provenance(), "shipped": False,
+            "note": "soft targets only; the teacher's weights are not used, copied or shipped"}} if teacher else {}),
         "tokenizer": {"vocab_size": tok.vocab_size, "merges": len(tok.merges), "requested": cfg.vocab_size},
         "data": {"dir": cfg.data_dir, **dataset.stats()}, "examples": data_stats,
         "buckets": [{"width": b["width"], "examples": len(b["ids"]), "rows": b["rows"]} for b in sampler.buckets],
@@ -348,11 +495,15 @@ def train(cfg: TrainConfig) -> dict:
 
     log(info)
 
+    def head_payload() -> dict:
+        return {"rerank_head": head.state_dict(), "rerank_config": asdict(rr_cfg)} if head is not None else {}
+
     def checkpoint(step: int) -> None:
         save_checkpoint(last, model=model.state_dict(), optimizer=opt.state_dict(), scaler=scaler.state_dict(),
                         step=step, best_val=best_val,
                         best_score=best_score, elapsed=elapsed, tokens_seen=tokens_seen, config=model.describe(),
-                        train_config=asdict(cfg))
+                        train_config=asdict(cfg), **head_payload(),
+                        **({"teacher_sha256": teacher_sha256} if teacher_sha256 else {}))
 
     def sync() -> None:
         if device.type == "mps":
@@ -362,7 +513,8 @@ def train(cfg: TrainConfig) -> dict:
 
     # ---- loop
     model.train()
-    window_loss, window_tokens, window_steps, window_retrieval = 0.0, 0, 0, 0.0
+    window_loss, window_tokens, window_steps, window_retrieval, window_distill = 0.0, 0, 0, 0.0, 0.0
+    window_rerank, last_rerank_val = 0.0, None
     t_window = time.time()
     val_history: list[dict] = []
     step = start_step
@@ -375,27 +527,47 @@ def train(cfg: TrainConfig) -> dict:
             x, y, w = sampler.batch(step)
             x, y = torch.from_numpy(x).to(device), torch.from_numpy(y).to(device)
             w = None if w is None else torch.from_numpy(w).to(device)
-            contrast = enc.make_batch(pairs, dataset, siblings, tok, dense, step, mined) if dense else None
+            contrast = enc.make_batch(pairs, dataset, siblings, tok, dense, step, mined, teacher) if dense else None
+            rr_batch = rr.make_rerank_batch(rr_rows, dataset, rr_pools, tok, rr_cfg, step) if head is not None else None
 
-            def losses(x=x, y=y, w=w, contrast=contrast):
-                """(what is optimised, the language-model loss, the contrastive loss or None)."""
+            def losses(x=x, y=y, w=w, contrast=contrast, rr_batch=rr_batch):
+                """{"total": what is optimised, "lm", "retrieval", "distill", "rerank"}: None for a term that is off."""
                 _, lm, _ = forward(x, y, loss_weights=w, label_smoothing=cfg.label_smoothing)
-                if contrast is None:
-                    return lm, lm, None
-                questions, documents, positive, false_negative = contrast
-                r = enc.contrastive_loss(enc.embed(model, questions, pad_id, device, dense.pooling),
-                                         enc.embed(model, documents, pad_id, device, dense.pooling),
-                                         positive.to(device), false_negative.to(device), dense.temperature)
-                return lm + cfg.retrieval_weight * r, lm, r
+                out = {"total": lm, "lm": lm, "retrieval": None, "distill": None, "rerank": None}
+                if contrast is not None:
+                    questions, documents, positive, false_negative, *targets = contrast
+                    q_vec = enc.embed(model, questions, pad_id, device, dense.pooling)
+                    d_vec = enc.embed(model, documents, pad_id, device, dense.pooling)
+                    r = enc.contrastive_loss(q_vec, d_vec, positive.to(device), false_negative.to(device),
+                                             dense.temperature)
+                    out["retrieval"] = r
+                    if not targets:
+                        out["total"] = lm + cfg.retrieval_weight * r
+                    else:
+                        kl = enc.distillation_loss(q_vec, d_vec, targets[0], cfg.distill_temp or dense.temperature,
+                                                   cfg.distill_teacher_temp)
+                        out["distill"] = kl
+                        out["total"] = lm + cfg.retrieval_weight * (r + cfg.distill_weight * kl)
+                if rr_batch is not None:
+                    rr_loss = rr.batch_loss(model, head, rr_batch, pad_id, device, cfg.rerank_pooling, cfg.rerank_null)
+                    out["rerank"] = rr_loss
+                    out["total"] = out["total"] + cfg.rerank_weight * rr_loss
+                return out
 
             if amp_dtype is not None:
                 with torch.autocast(device_type=device.type, dtype=amp_dtype):
-                    total, loss, r_loss = losses()
+                    terms = losses()
             else:
-                total, loss, r_loss = losses()
-            optimizer_step(model, opt, scaler, total, cfg.grad_clip)
+                terms = losses()
+            total, loss, r_loss, kl_loss, rr_loss = (
+                terms[k] for k in ("total", "lm", "retrieval", "distill", "rerank"))
+            optimizer_step(model, opt, scaler, total, cfg.grad_clip, clip_params if head is not None else None)
             if r_loss is not None:
                 window_retrieval += float(r_loss.detach())
+            if kl_loss is not None:
+                window_distill += float(kl_loss.detach())
+            if rr_loss is not None:
+                window_rerank += float(rr_loss.detach())
             window_loss += float(loss.detach())
             window_tokens += x.numel()
             window_steps += 1
@@ -412,8 +584,15 @@ def train(cfg: TrainConfig) -> dict:
                 if dense:
                     require_finite(window_retrieval, "the contrastive loss", done)
                     rec["retrieval_loss"] = round(window_retrieval / window_steps, 4)
+                if teacher:
+                    require_finite(window_distill, "the distillation loss", done)
+                    rec["distill_loss"] = round(window_distill / window_steps, 4)
+                if head is not None:
+                    require_finite(window_rerank, "the rerank loss", done)
+                    rec["rerank_loss"] = round(window_rerank / window_steps, 4)
                 log(rec)
                 window_loss, window_tokens, window_steps, window_retrieval = 0.0, 0, 0, 0.0
+                window_distill = window_rerank = 0.0
                 t_window = time.time()
             if done % cfg.eval_every == 0 or done == end:
                 v_open, em_open = answer_metrics(model, val_open, pad_id, device) if val_open else (None, None)
@@ -430,6 +609,12 @@ def train(cfg: TrainConfig) -> dict:
                                                                    device=device), "val", ks=(1, 4))
                     model.train()
                     rec.update({"val_dense_recall@1": found["recall@1"], "val_dense_recall@4": found["recall@4"]})
+                if head is not None:  # the head on the validation questions, next to the retriever's own order
+                    last_rerank_val = rr.rerank_val_report(model, head, tok, dataset, retriever, rr_cfg, device)
+                    model.train()
+                    rec.update({"val_rerank_top1": last_rerank_val["rerank_top1"],
+                                "val_retriever_top1": last_rerank_val["retriever_top1"],
+                                "val_rerank_cand_hit": last_rerank_val["cand_hit"]})
                 val_history.append(rec)
                 log(rec)
                 best_val = min(best_val, val)
@@ -437,7 +622,8 @@ def train(cfg: TrainConfig) -> dict:
                 if parts and score > best_score:
                     best_score = score
                     save_checkpoint(out / "ckpt_best.pt", model=model.state_dict(), step=done, best_val=val,
-                                    val_em=val_em, config=model.describe(), train_config=asdict(cfg))
+                                    val_em=val_em, config=model.describe(), train_config=asdict(cfg),
+                                    **head_payload())
                 t_window = time.time()
             if done % cfg.ckpt_every == 0 or done == end:
                 checkpoint(done)
@@ -462,6 +648,16 @@ def train(cfg: TrainConfig) -> dict:
     if dense:  # how much the learned ranking weighs next to BM25: chosen on the validation questions
         summary["retrieval"] = {"pooling": dense.pooling, "temperature": dense.temperature,
                                 **enc.fusion_report(model, tok, dataset, retriever, dense.pooling, device)}
+    if head is not None:
+        report = last_rerank_val
+        if dense:  # the candidates a site would score: the fused ranking, now that its weight is known
+            fused = enc.DenseRetriever(model, tok, retriever.docs, dense.pooling, retriever,
+                                       summary["retrieval"]["weight"], device)
+            report = None
+        if report is None:
+            report = rr.rerank_val_report(model, head, tok, dataset, fused if dense else retriever, rr_cfg, device)
+        summary["rerank"] = {**info["rerank"], "mode": "joint", "val": report,
+                             "retriever": "bm25+own" if dense else "bm25"}
     (out / "run.json").write_text(json.dumps(summary, indent=1, ensure_ascii=False), encoding="utf-8")
     return summary
 
@@ -501,6 +697,32 @@ def parse_args(argv=None) -> TrainConfig:
     ap.add_argument("--retrieval-mined-negatives", type=int, default=d.retrieval_mined_negatives,
                     help="per contrastive question, add this many of the BM25 index's best wrong facts for it")
     ap.add_argument("--retrieval-pooling", default=d.retrieval_pooling, choices=["mean", "last"])
+    ap.add_argument("--distill-from", default=d.distill_from, metavar="TEACHER_DIR",
+                    help="teacher directory (scripts/teacher.py score): soft targets for the learned ranking of "
+                         "--retrieval-weight; the teacher is only read during training and never shipped")
+    ap.add_argument("--distill-weight", type=float, default=d.distill_weight,
+                    help="weight of KL(teacher || student) inside the retrieval term")
+    ap.add_argument("--distill-temp", type=float, default=d.distill_temp,
+                    help="student softmax temperature of the KL (default: --retrieval-temperature)")
+    ap.add_argument("--distill-k", type=int, default=d.distill_k,
+                    help="teacher facts (not gold) added per contrastive question as documents and KL candidates")
+    ap.add_argument("--distill-teacher-temp", type=float, default=d.distill_teacher_temp,
+                    help="temperature of the teacher's softmax over its cosines")
+    ap.add_argument("--rerank-weight", type=float, default=d.rerank_weight,
+                    help="weight of a listwise re-ranking loss (cross-encoder head on the same network) added to "
+                         "every step (0 = off; brasa.rerank has the frozen probe)")
+    ap.add_argument("--rerank-batch", type=int, default=d.rerank_batch, help="(question, gold fact) rows per step")
+    ap.add_argument("--rerank-k", type=int, default=d.rerank_k, help="candidates per row: gold + negatives")
+    ap.add_argument("--rerank-negatives", default=d.rerank_negatives, metavar="SRC:N,...",
+                    help="negatives per row: cross-fitted BM25 top facts (folds), same-topic siblings, teacher facts")
+    ap.add_argument("--rerank-folds", type=int, default=d.rerank_folds,
+                    help="folds of the BM25 negatives (reuses --context-folds' indices when equal)")
+    ap.add_argument("--no-rerank-null", dest="rerank_null", action="store_false",
+                    help="no null column and no rows without facts")
+    ap.add_argument("--rerank-pooling", default=d.rerank_pooling, choices=["mean", "last"])
+    ap.add_argument("--rerank-teacher", default=d.rerank_teacher, metavar="TEACHER_DIR",
+                    help="teacher whose best facts are negatives (default: --distill-from's teacher, if any); "
+                         "only read during training and never shipped")
     ap.add_argument("--vocab-size", type=int, default=d.vocab_size)
     ap.add_argument("--block-size", type=int, default=d.block_size, help="context length")
     ap.add_argument("--seed", type=int, default=d.seed)
@@ -538,13 +760,20 @@ def parse_args(argv=None) -> TrainConfig:
                          "without the questions of its fold (0 = one index that holds every training question)")
     ap.add_argument("--importance-power", type=float, default=dd.importance_power,
                     help="sample an example in proportion to (importance of its fact / 5) ** this; 0 = uniform")
+    ap.add_argument("--kind-weights", default="", metavar="K=W,...",
+                    help="extra sampling weight per QA kind, e.g. multi=2.2,oos=2.2 (kinds: "
+                         + ", ".join(KINDS) + "; others stay 1.0); composes with --importance-power")
     a = ap.parse_args(argv)
+    try:
+        kind_weights = parse_kind_weights(a.kind_weights)
+    except ValueError as e:
+        ap.error(f"--kind-weights: {e}")
     data = DataConfig(variants=a.variants, open_book_prob=a.open_book_prob, noise_prob=a.noise_prob,
                       word_dropout_prob=a.word_dropout_prob, word_dropout_rate=a.word_dropout_rate,
                       oracle_prob=a.oracle_prob, drop_gold_prob=a.drop_gold_prob, shuffle_prob=a.shuffle_prob,
                       random_distractor_prob=a.random_distractor_prob, counterfactual_prob=a.counterfactual_prob,
                       context_folds=a.context_folds,
-                      importance_power=a.importance_power,
+                      importance_power=a.importance_power, kind_weights=kind_weights,
                       prompt_loss_weight=a.prompt_loss_weight, prompt=PromptConfig(max_facts=a.max_facts))
     fields = {k: v for k, v in vars(a).items() if k in TrainConfig.__dataclass_fields__}
     return TrainConfig(**fields, data=data)

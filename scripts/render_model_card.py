@@ -23,17 +23,18 @@ MODE_NAMES = {
     "closed_book_constrained": "closed-book, any curated sentence",
     "open_book_retrieved": "open-book, retrieved facts only",
     "open_book_ranked": "open-book, retrieved facts + ranking prior (site default)",
+    "open_book_reranked": "open-book, retrieved facts re-ranked by the model's own head + ranking prior",
     "first_hit": "retriever's first fact (no model)",
 }
 # open-book decodings, from the one the site uses to the least constrained
-SITE_MODES = ("open_book_ranked", "open_book_retrieved", "open_book_constrained", "open_book")
+SITE_MODES = ("open_book_reranked", "open_book_ranked", "open_book_retrieved", "open_book_constrained", "open_book")
 KIND_NAMES = {"single": "one fact", "multi": "several facts", "meta": "about the model", "chitchat": "small talk",
               "oos": "out of scope"}
 FILE_NOTES = {
     "model.i8.bin": "weights, int8 with one scale per row (what the site loads)",
     "model.f16.bin": "weights, float16",
     "tokenizer.json": "BPE merges and control tokens",
-    "retrieval.json": "BM25 index over the knowledge base",
+    "retrieval.json": "BM25 index over the knowledge base (plus the facts' int8 vectors when the model ranks them)",
     "manifest.json": "configuration, sizes and checksums",
 }
 
@@ -110,7 +111,35 @@ def files_table(files: dict) -> str:
     return "\n".join(lines)
 
 
-def decoding_note(decoding: dict) -> str:
+def rerank_decoding_note(decoding: dict, headline: dict | None = None) -> str:
+    """The sentence about the open_book_reranked rows (empty when the card has none)."""
+    r = decoding.get("rerank") or {}
+    if not r:
+        return ""
+    chosen = (" The values were chosen on the validation questions." if r.get("chosen_on") == "val"
+              else " The values were given by hand, not chosen on validation.")
+    if r.get("weight"):
+        form = (f"each of the first {r.get('k')} retrieved facts gets `{r['weight']} x (its head score - the best "
+                f"head score)` nats on top of the retriever's ranking prior (weight {r.get('retriever_weight')}, "
+                f"{r.get('kind')} form), and the facts with the highest total are shown")
+    else:
+        form = (f"the head's weight is 0, so the {r.get('k')} first retrieved facts keep the retriever's order and "
+                "the head changes nothing")
+    test = ((headline or {}).get("open_book_reranked") or {}).get("test") or {}
+    measured = ""
+    if "candidates_hit" in test and "gold_in_top1" in test:
+        measured = (f" On held-out test questions the gold fact is among the facts the head scores for "
+                    f"{pct(test['candidates_hit'])}; it is the retriever's first hit for "
+                    f"{pct(test.get('retriever_gold_in_top1'))} and the first fact shown after re-ranking for "
+                    f"{pct(test['gold_in_top1'])}.")
+    auc = test.get("oos_auc_max_score")
+    diagnostic = (f" The best head score tells questions that have a fact from those that have none with an AUC of "
+                  f"{auc:.3f} (a diagnostic: refusals are still decided by the language model and the fixed answers)."
+                  if auc is not None else "")
+    return f" Re-ranked rows: {form}.{chosen}{measured}{diagnostic}"
+
+
+def decoding_note(decoding: dict, headline: dict | None = None) -> str:
     retriever = decoding.get("retriever") or {}
     kind = retriever.get("kind", "bm25")
     if kind == "bm25+own":
@@ -129,14 +158,17 @@ def decoding_note(decoding: dict) -> str:
                   f"validation questions{fixed}")
     else:
         ranked = " No ranking prior was chosen for this model: the two 'retrieved facts' rows are the same decoding."
-    return f"Retriever used in the open-book rows: {how}.{ranked}"
+    return f"Retriever used in the open-book rows: {how}.{ranked}{rerank_decoding_note(decoding, headline)}"
 
 
 def pretraining_note(training: dict) -> str:
     """Where the weights started: random, or a language-model pretraining run of the same code (from scratch)."""
     init = training.get("init_from") or {}
+    teacher = (" One outside model was used, during training only and never shipped: a pretrained teacher whose "
+               "scores shaped the ranking (see Retrieval)." if training.get("distillation") else "")
     if not init:
-        return "The weights start random and the only training data is the question corpus described below."
+        return ("The weights start random and the only training data is the question corpus described below."
+                + teacher)
     corpus = init.get("corpus") or {}
     manifests = list((corpus.get("manifests") or {}).values())
     source = ""
@@ -153,14 +185,14 @@ def pretraining_note(training: dict) -> str:
     return ("Still from scratch: the weights start random and are first trained by this repository's own code as a "
             f"plain language model on public text ({init.get('steps'):,} steps, {tokens}, {minutes} on the same "
             f"laptop" + (f", validation perplexity {ppl}" if ppl else "") + "), then on the question corpus. No "
-            f"pretrained weights or tokenizers from anyone else are involved.{source}")
+            f"pretrained weights or tokenizers from anyone else are in the network.{teacher}{source}")
 
 
 def retriever_note(training: dict) -> str:
     info = training.get("retrieval") or {}
     if not info:
         return ("Facts come from a BM25 retriever over the knowledge base (`retrieval.json`: words and character "
-                "trigrams of the facts, their topic names and the training questions).")
+                "trigrams of the facts, their topic names and the training questions)." + rerank_note(training))
     fused = ((info.get("recall") or {}).get("fused") or {}).get("test") or {}
     lexical = ((info.get("recall") or {}).get("lexical") or {}).get("test") or {}
     found = ""
@@ -173,7 +205,51 @@ def retriever_note(training: dict) -> str:
             "own opinion. The same network that writes the answer is also trained, with a contrastive loss, to put "
             "a question next to the fact that answers it: the browser runs it once over the question, pools its "
             "final hidden states into one vector and compares it with the precomputed vectors of the facts "
-            f"(int8, inside `retrieval.json`; fusion weight {info.get('weight')}).{found}")
+            f"(int8, inside `retrieval.json`; fusion weight {info.get('weight')}).{found}"
+            + distillation_note(training) + rerank_note(training))
+
+
+def rerank_note(training: dict) -> str:
+    """Disclosure of the re-ranking head and of a teacher used for its negatives (empty without a head)."""
+    r = training.get("rerank") or {}
+    if not r:
+        return ""
+    how = (f"trained together with the language model (loss weight {r.get('weight')})" if r.get("mode") == "joint"
+           else f"trained alone on the frozen network ({r.get('steps')} steps, a linear probe)")
+    val = r.get("val") or {}
+    found = (f" On {val.get('n')} validation questions the retriever's first hit is the gold fact for "
+             f"{pct(val.get('retriever_top1'))} and the head's first choice for {pct(val.get('rerank_top1'))} "
+             f"(gold among the candidates: {pct(val.get('cand_hit'))})." if val.get("n") else "")
+    t = r.get("teacher") or {}
+    teacher = (f" Some negatives came from a teacher (`{t.get('model')}`, used during training only): it is not "
+               "shipped, its weights are not used and Brasa's weights still start random." if t
+               else " No teacher was used: a teacher share of the negatives was filled from the other sources."
+               if "teacher" in str(r.get("negatives")) else "")
+    exported = ("not exported: no decoding setting of this release uses it" if r.get("shipped") is False
+                else "exported, the head is one int16 vector inside `retrieval.json`")
+    return (f" Re-ranking: a linear head on the same network's pooled final state scores `{r.get('sequence')}` for "
+            f"each retrieved fact ({exported}). It is {how}, "
+            f"listwise: the gold fact against {r.get('k_train')} candidates drawn as `{r.get('negatives')}` "
+            f"(BM25 facts from indexes that never saw the question's fold, same-topic facts"
+            f"{', a teacher' if t else ''}){' and a null option' if r.get('null') else ''}.{found}{teacher}")
+
+
+def distillation_note(training: dict) -> str:
+    """Disclosure of a teacher used during training (empty when there was none)."""
+    d = training.get("distillation") or {}
+    if not d:
+        return ""
+    t = d.get("teacher") or {}
+    recall = (t.get("recall") or {}).get("test") or {}
+    reference = (f" For reference, the teacher itself finds the gold fact first for {pct(recall.get('recall@1'))} of "
+                 f"the held-out test questions and among the first four for {pct(recall.get('recall@4'))} "
+                 "(not a Brasa result).") if recall else ""
+    revision = f" at revision `{str(t['revision'])[:8]}`" if t.get("revision") else ""
+    return (f" Distillation: during training only, a teacher (`{t.get('model')}`{revision}, {t.get('epochs')} epochs of "
+            f"fine-tuning on the training questions alone) scored the training questions against the facts, and the "
+            f"learned ranking was pulled towards those scores (KL weight {d.get('weight')}, {d.get('k')} teacher facts "
+            "per question as extra negatives). The teacher is not shipped, its weights are not used and Brasa's "
+            f"weights still start random.{reference}")
 
 
 def render(card: dict, template: str) -> str:
@@ -196,7 +272,7 @@ def render(card: dict, template: str) -> str:
         "evaluation_table": evaluation_table(evaluation) if test else None,
         "visitor_table": visitor_table(evaluation) if test else None,
         "breakdown_tables": breakdown_tables(evaluation) if test else None,
-        "decoding_note": decoding_note(evaluation.get("float32", {}).get("decoding") or {}),
+        "decoding_note": decoding_note(evaluation.get("float32", {}).get("decoding") or {}, headline),
         "pretraining_note": pretraining_note(training),
         "retriever_note": retriever_note(training),
         "corpus_warning": (

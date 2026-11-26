@@ -15,6 +15,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import numpy as np
+import torch
+
 from brasa.config import GPTConfig, PromptConfig
 from brasa.data import load_dataset, tokenizer_texts
 from brasa.export import default_prompts, export_model
@@ -28,6 +31,17 @@ OUT = ROOT / "tests" / "fixtures" / "tiny"
 VOCAB_SIZE = 512
 MODEL = dict(block_size=128, n_layer=2, n_head=4, d_model=48)
 PROMPT = PromptConfig(max_question_tokens=24, answer_reserve=16, max_facts=3)
+# the re-ranking head: random, like the weights (this fixture is about agreement, not about ranking well).
+# k = 4 > max_facts = 3, so the fusion that lets a fourth candidate in is exercised.
+RERANK_CONFIG = dict(pooling="last", max_question_tokens=24, max_fact_tokens=48)
+RERANK_DECODING = dict(k=4, weight=4.0, retriever_weight=6.0, kind="score")
+RERANK_BIAS = 0.1
+
+
+def rerank_head(d_model: int = MODEL["d_model"]) -> tuple[np.ndarray, float]:
+    """(w, b) of the fixture's head: w ~ N(0, 4 / sqrt(d)) from a seeded generator, b = 0.1."""
+    g = torch.Generator().manual_seed(3)
+    return (torch.randn(d_model, generator=g, dtype=torch.float64) * (4.0 / d_model**0.5)).numpy(), RERANK_BIAS
 
 
 def build(out: Path = OUT) -> dict:
@@ -40,7 +54,8 @@ def build(out: Path = OUT) -> dict:
     # dense: the index also carries one vector per fact (the model read as an encoder), fused with BM25;
     # prior: the retriever's ranking counts in the choice among the retrieved facts (the session's default)
     return export_model(model, tok, out, prompts, texts, PROMPT, "brasa-tiny", ("f16", "i8"), retriever, dataset,
-                        dense={"weight": 1.0, "pooling": "mean"}, prior={"kind": "score", "weight": 6.0, "fixed": 0.0})
+                        dense={"weight": 1.0, "pooling": "mean"}, prior={"kind": "score", "weight": 6.0, "fixed": 0.0},
+                        rerank={"head": rerank_head(), "config": RERANK_CONFIG, "decoding": RERANK_DECODING})
 
 
 if __name__ == "__main__":

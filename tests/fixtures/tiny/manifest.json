@@ -5,7 +5,7 @@
   "magic": "TGPT",
   "version": 1
  },
- "created_at": "2026-11-13T05:04:59-0300",
+ "created_at": "2026-11-25T21:22:28-0300",
  "config": {
   "vocab_size": 512,
   "block_size": 128,
@@ -42,10 +42,10 @@
    "sha256": "b5dcef0f92ae6f127389d0b7a8279eeafb0ab2e00f7f54c755414e927777284b"
   },
   "testvec.f16.json": {
-   "bytes": 60944,
-   "gzip": 20293,
-   "brotli": 15561,
-   "sha256": "f01637a1ccd83afec4a6fb0decd5ea59ded54144d5680770661fa36516260fd5"
+   "bytes": 83807,
+   "gzip": 29179,
+   "brotli": 22778,
+   "sha256": "fc6b0956f103e568fa82778ea7ddb7e67d49683b87e1544e2c86971b2138b372"
   },
   "model.i8.bin": {
    "bytes": 91172,
@@ -54,10 +54,10 @@
    "sha256": "b9d9a170a4ef9c097e4a9f3b32d3e7ae2c330f1269876071fc364db01c28ebe4"
   },
   "testvec.i8.json": {
-   "bytes": 61036,
-   "gzip": 20368,
-   "brotli": 15505,
-   "sha256": "4940b0f3eb1eb1173f5ed88066a59087dbe19a699dd5e21d102b8a5fe97c3c8b"
+   "bytes": 83891,
+   "gzip": 29203,
+   "brotli": 22732,
+   "sha256": "abf73ebbeeaed52d976a908083d96d9474ca7e81783f3e25e7c1819db6d63744"
   },
   "tokenizer.json": {
    "bytes": 2530,
@@ -66,16 +66,16 @@
    "sha256": "1b7acf8ef7f9ff6f6a1fb641586f6e48aeff5ea14ac16954e99815382bdb92db"
   },
   "retrieval.json": {
-   "bytes": 86924,
-   "gzip": 28020,
-   "brotli": 22867,
-   "sha256": "821097ccac04fd7f1e6c0eecc8ec615bee986867d87b168aa9fb6bd20a3020ad"
+   "bytes": 87443,
+   "gzip": 28347,
+   "brotli": 23161,
+   "sha256": "e1081f887cee4b847836db389879bccc93d07a86a395443a320770e284de17f2"
   },
   "parity.json": {
-   "bytes": 318308,
-   "gzip": 42536,
-   "brotli": 31674,
-   "sha256": "ea4e761cd83f6308cd3db2375e9f54f564debac5d6301aeded34e4410154cc53"
+   "bytes": 403297,
+   "gzip": 75957,
+   "brotli": 58657,
+   "sha256": "b63592f6ac38df3f6037414a023bab283b63710c3e2c9072343c6679c85fcde6"
   }
  },
  "quantisation": {
@@ -97,6 +97,22 @@
   "weight": 1.0,
   "max_tokens": 128,
   "scale": 0.0044705938166520725,
+  "weights": "i8"
+ },
+ "rerank": {
+  "version": 1,
+  "dim": 48,
+  "pooling": "last",
+  "max_question_tokens": 24,
+  "max_fact_tokens": 48,
+  "scale": 3.918018637810329e-05,
+  "bias": 0.1,
+  "k": 4,
+  "decoding": {
+   "weight": 4.0,
+   "retriever_weight": 6.0,
+   "kind": "score"
+  },
   "weights": "i8"
  },
  "decoding_prior": {

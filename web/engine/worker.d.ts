@@ -2,7 +2,7 @@
 // every response repeats it. client.js implements the page side.
 import type { AttentionSnapshot, InspectOptions, ModelConfig, SamplingOptions, StopReason, TopToken } from './engine.js';
 import type { PromptConfig } from './prompt.js';
-import type { DecodingPrior, Hit, RetrievalIndex } from './retrieval.js';
+import type { DecodingPrior, Hit, RerankDecoding, RetrievalIndex } from './retrieval.js';
 import type { TokenSpan } from './tokenizer.js';
 
 export interface WorkerSampling extends SamplingOptions {
@@ -77,11 +77,45 @@ export interface AskRequest {
    */
   prior?: boolean | number | Partial<DecodingPrior>;
   /**
+   * With an index that carries a reranker (ModelInfo.rerank): how the retriever's best candidates are re-ranked
+   * before the facts are shown. The model reads each candidate together with the question, a linear head scores
+   * it, and the scores are fused with the retriever's ranking (rerankSelect) into the facts of the context, in
+   * the fused order, and their priors.
+   * Omitted or true: the setting stored in the index (chosen on validation questions). false or 0: the
+   * retriever's own order. A number: that weight. An object: merged over the index's setting; `k` is how many
+   * candidates are scored (the facts shown are still `k` of the request or the model's max_facts).
+   * With the 'retrieved' constraint the fused values are the prior of the answer: `prior: false` or 0 still
+   * switches it off (the model alone decides among the facts shown), a `fixed` of `prior` still applies, and
+   * the retriever's part of the weight is `retriever_weight` here, not the weight of `prior`.
+   * Without a rerank section in the index the option does nothing.
+   */
+  rerank?: boolean | number | AskRerank;
+  /**
    * How the facts are ranked in open-book mode. With an index that carries fact vectors (ModelInfo.dense)
    * the model first reads the question as an encoder and the ranking is BM25 fused with the cosine;
    * false keeps the lexical ranking alone.
    */
   dense?: boolean;
+}
+
+/** The re-ranking settings of an `ask`, each over the index's own. */
+export interface AskRerank extends Partial<RerankDecoding> {
+  /** How many of the retriever's best hits are scored. */
+  k?: number;
+  /** Same as retriever_weight. */
+  retrieverWeight?: number;
+}
+
+/** What a re-ranked `ask` did: the settings it used and what the head said about each candidate. */
+export interface RerankReport {
+  k: number;
+  weight: number;
+  retrieverWeight: number;
+  kind: 'rank' | 'score';
+  /** The head's score of each candidate, in the retriever's order. */
+  scores: number[];
+  /** The candidates (the retriever's best k), in the retriever's order. */
+  candidates: string[];
 }
 
 /** How the facts of an answer were ranked: BM25 alone, or fused with the model's own ranking. */
@@ -150,6 +184,8 @@ export interface ModelInfo {
   dense: boolean;
   /** The default prior of constrained open-book answers (the one stored in the index), or null for none. */
   prior: DecodingPrior | null;
+  /** The default re-ranking of `ask` (the reranker of the index): candidates scored, weights; null for none. */
+  rerank: { k: number; weight: number; retrieverWeight: number } | null;
   fetchMs: number;
   initMs: number;
 }
@@ -163,7 +199,11 @@ export interface ContextMessage {
   type: 'context';
   id: number;
   mode: 'open' | 'closed';
-  hits: Hit[];
+  /**
+   * The facts, best first. Re-ranked: the facts chosen from the candidates in the fused order (at most the
+   * model's max_facts), each with its score and its place among the candidates.
+   */
+  hits: (Hit & { rerankScore?: number; retrieverRank?: number })[];
   used: number;
   /** Whether this answer is constrained to curated sentences. */
   constrained: boolean;
@@ -171,7 +211,12 @@ export interface ContextMessage {
   constraint: ConstraintKind | null;
   /** Open-book only: how the facts were ranked. */
   retriever?: RetrieverKind;
-  /** With constraint 'retrieved' only: the prior that ranking has on the answer, or null for none. */
+  /** Present when the facts were re-ranked (never without a rerank section, or with rerank: false). */
+  rerank?: RerankReport;
+  /**
+   * With constraint 'retrieved' only: the prior that ranking has on the answer, or null for none. Re-ranked:
+   * { kind, weight: the retriever's weight in the fusion, fixed }; the facts' priors are the fused values.
+   */
   prior?: DecodingPrior | null;
 }
 
@@ -215,6 +260,9 @@ export interface GenerationStats {
   constrained: boolean;
   /** 'retrieved', 'kb', or null for free generation. */
   constraint: ConstraintKind | null;
+  /** Re-ranked asks only: milliseconds of the scoring passes, and the tokens they ran (the question once). */
+  rerankMs?: number;
+  rerankTokens?: number;
 }
 
 /** Last message of an `ask` or `generate`. */

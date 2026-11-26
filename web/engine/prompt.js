@@ -43,3 +43,25 @@ export function buildPrompt(tok, question, facts, blockSize, cfg = DEFAULT_PROMP
   ids.push(s[SPECIALS.a]);
   return { ids, used };
 }
+
+// ---------------------------------------------------------------------------- rerank sequences
+//
+//   [<|bos|>, <|q|>, question[:Lq], <|sep|>]  +  [fact[:Lf], <|sep|>]
+//
+// The K candidates of one question share the first part (the prefix); Engine.embedMany runs it once. The
+// pattern <|q|>...<|sep|> never occurs in the language-model data. Mirrors rerank_prefix/rerank_suffix in
+// src/brasa/rerank.py. `section` is index.rerank (max_question_tokens, max_fact_tokens) or the decoded
+// Retriever.rerank (maxQuestionTokens, maxFactTokens).
+
+const limit = (section, snake, camel) => section[snake] ?? section[camel];
+
+/** Token ids of the shared part: <|bos|> <|q|> question (cut to max_question_tokens) <|sep|>. */
+export function rerankPrefix(tok, question, section) {
+  const s = tok.specialIds;
+  return [s[SPECIALS.bos], s[SPECIALS.q], ...tok.encode(question).slice(0, limit(section, 'max_question_tokens', 'maxQuestionTokens')), s[SPECIALS.sep]];
+}
+
+/** Token ids of one candidate: the fact text (cut to max_fact_tokens) <|sep|>. */
+export function rerankSuffix(tok, text, section) {
+  return [...tok.encode(text).slice(0, limit(section, 'max_fact_tokens', 'maxFactTokens')), tok.specialIds[SPECIALS.sep]];
+}

@@ -409,6 +409,33 @@ def fold_retrievers(dataset: Dataset, n: int, make) -> list:
     return [make(lambda r, i=i: fold_of(r.id, n) == i) for i in range(n)]
 
 
+def check_kind_weights(weights: dict[str, float]) -> dict[str, float]:
+    """The kind weights as floats; ValueError on a kind that is not in KINDS or a weight that is not > 0."""
+    out = {}
+    for kind, w in (weights or {}).items():
+        if kind not in KINDS:
+            raise ValueError(f"unknown kind {kind!r} in kind weights; choose from {KINDS}")
+        if not float(w) > 0 or float(w) == float("inf"):
+            raise ValueError(f"kind weight for {kind!r} must be a positive number, got {w!r}")
+        out[kind] = float(w)
+    return out
+
+
+def parse_kind_weights(text: str) -> dict[str, float]:
+    """'multi=2.2,oos=2.2' -> {"multi": 2.2, "oos": 2.2}; ValueError on a malformed pair, an unknown kind or
+    a weight that is not positive."""
+    out: dict[str, float] = {}
+    for pair in filter(None, (p.strip() for p in text.split(","))):
+        kind, sep, value = pair.partition("=")
+        if not sep:
+            raise ValueError(f"kind weight {pair!r} is not of the form kind=weight")
+        try:
+            out[kind.strip()] = float(value)
+        except ValueError:
+            raise ValueError(f"kind weight {pair!r}: {value.strip()!r} is not a number") from None
+    return check_kind_weights(out)
+
+
 def build_examples(dataset: Dataset, split: str, tok, retriever, cfg: DataConfig, block_size: int,
                    seed: int = 0, folds: list | None = None) -> tuple[list[Example], dict]:
     """Turn the QA records of a split into training examples. Deterministic for a given seed.
@@ -421,6 +448,7 @@ def build_examples(dataset: Dataset, split: str, tok, retriever, cfg: DataConfig
     examples: list[Example] = []
     open_with_gold = gold_hits = n_counterfactual = 0
     names = name_pool(dataset) if cfg.counterfactual_prob > 0 else {}
+    kind_weights = check_kind_weights(cfg.kind_weights)
     shared = retriever
 
     def variant(rec: QARecord, v: int, has_retriever: bool) -> tuple[random.Random, str, bool]:
@@ -464,6 +492,8 @@ def build_examples(dataset: Dataset, split: str, tok, retriever, cfg: DataConfig
             ex = make_example(tok, question, answer, facts, block_size, cfg.prompt)
             ex.record, ex.open_book, ex.gold_in_context = rec.id, open_book, gold_in
             ex.weight = (importance / 5.0) ** cfg.importance_power if cfg.importance_power else 1.0
+            if kind_weights:
+                ex.weight *= kind_weights.get(rec.kind, 1.0)
             examples.append(ex)
     lengths = sorted(len(e.ids) for e in examples) or [0]
     n_open = sum(e.open_book for e in examples)
@@ -490,8 +520,10 @@ class BatchSampler:
     Every example starts at position 0, exactly as at inference time. Rows are padded to the width of
     their bucket and a batch holds batch_tokens / width rows, so short examples are not drowned in
     padding and every step costs about the same. A bucket is chosen with probability proportional to
-    its token mass, which makes every example equally likely per step (or likely in proportion to
-    Example.weight, when the examples carry importance weights). batch(step) is a pure function of
+    its token mass (sum of the example weights times the width), and a bucket yields batch_tokens / width
+    rows: the expected rows per step from a bucket are therefore proportional to the sum of its weights,
+    whatever its width, which makes every example equally likely per step (or likely in proportion to
+    Example.weight, when the examples carry importance or kind weights). batch(step) is a pure function of
     (seed, step): resuming a run replays exactly the batches it would have seen."""
 
     examples: list[Example]

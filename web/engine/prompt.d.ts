@@ -28,3 +28,13 @@ export function buildPrompt(
   blockSize: number,
   cfg?: PromptConfig,
 ): { ids: number[]; used: number };
+
+/** The two token limits of a rerank section: index.rerank, or the decoded Retriever.rerank. */
+export type RerankLimits =
+  | { max_question_tokens: number; max_fact_tokens: number }
+  | { maxQuestionTokens: number; maxFactTokens: number };
+
+/** Rerank sequence, shared part: <|bos|> <|q|> question (cut to the limit) <|sep|>. */
+export function rerankPrefix(tok: Tokenizer, question: string, section: RerankLimits): number[];
+/** Rerank sequence, one candidate: fact text (cut to the limit) <|sep|>. */
+export function rerankSuffix(tok: Tokenizer, text: string, section: RerankLimits): number[];

@@ -113,6 +113,9 @@ class DataConfig:
     context_folds: int = 0
     # sampling weight of an example: (importance of its fact / 5) ** importance_power; 0 = uniform
     importance_power: float = 0.0
+    # extra sampling weight per QA kind (data.KINDS), multiplied into the importance weight: {"multi": 2.2}
+    # draws a multi-fact example 2.2 times as often as a "single" one (default weight 1.0). Empty = unchanged.
+    kind_weights: dict[str, float] = field(default_factory=dict)
     prompt_loss_weight: float = 0.0  # loss weight of the non-answer tokens (0 = answer span only, 1 = all)
     prompt: PromptConfig = field(default_factory=PromptConfig)
 

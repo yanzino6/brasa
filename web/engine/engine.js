@@ -543,6 +543,60 @@ export class Engine {
   }
 
   /**
+   * embed(prefix.concat(suffix), pooling) for several suffixes that share one prefix, without running the
+   * prefix more than once: the prefix is stepped once, and for every suffix the cache is rewound to its
+   * end. Every position is computed by the same step() as in embed() and the pooled sum is accumulated in
+   * the same order (the prefix's states first, then the suffix's, in float64), so each vector is equal to
+   * the one embed() gives for the whole sequence bit for bit. Used to score the K candidates of a question
+   * with the rerank head (retrieval.js rerankScore). Like embed(), it leaves the context empty.
+   * @param {ArrayLike<number>} prefix
+   * @param {ArrayLike<number>[]} suffixes  each one non-empty
+   * @param {'mean'|'last'} [pooling='last']
+   * @returns {Float32Array[]} one unit vector per suffix
+   */
+  embedMany(prefix, suffixes, pooling = 'last') {
+    if (!prefix.length) throw new Error('nothing to embed');
+    if (pooling !== 'mean' && pooling !== 'last') throw new Error(`unknown pooling: ${pooling}`);
+    for (const suffix of suffixes) {
+      if (!suffix.length) throw new Error('nothing to embed');
+      if (prefix.length + suffix.length > this.contextLength) {
+        throw new Error(`sequence of ${prefix.length + suffix.length} tokens exceeds the context length ${this.contextLength}`);
+      }
+    }
+    const { heap, d, x, h } = this, gain = this.t['norm_f.weight'];
+    const base = new Float64Array(d);
+    this.position = 0;
+    for (let i = 0; i < prefix.length; i++) {
+      this.step(prefix[i], false);
+      if (pooling === 'mean') {
+        this._rmsnorm(x, h, gain);
+        for (let j = 0; j < d; j++) base[j] += heap[h + j];
+      }
+    }
+    const out = [];
+    for (const suffix of suffixes) {
+      this.rewind(prefix.length);
+      const sum = Float64Array.from(base);
+      for (let i = 0; i < suffix.length; i++) {
+        this.step(suffix[i], false);
+        if (pooling === 'mean' || i === suffix.length - 1) {
+          this._rmsnorm(x, h, gain);
+          for (let j = 0; j < d; j++) sum[j] += heap[h + j];
+        }
+      }
+      let ss = 0;
+      for (let j = 0; j < d; j++) ss += sum[j] * sum[j];
+      const inv = 1 / Math.max(Math.sqrt(ss), 1e-12);
+      const vector = new Float32Array(d);
+      for (let j = 0; j < d; j++) vector[j] = sum[j] * inv;
+      out.push(vector);
+    }
+    this.position = this.reusedTokens = 0;
+    this._captured = false;
+    return out;
+  }
+
+  /**
    * Generate token by token. Yields { index, token, stop } for every new token, plus what `inspect` asks:
    *   inspect.top: k      -> top: [{ id, prob, logit }]  the model's k most likely tokens at this step
    *                          prob: probability the model gave to the chosen token

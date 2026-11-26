@@ -170,3 +170,44 @@ def test_the_dense_section_fuses_cosine_and_bm25_with_exact_integer_arithmetic(t
     assert all(h.lang == "en" for h in fused.search(query, 3, lang="en", vector=q))
     with pytest.raises(ValueError, match="one vector per document"):
         Bm25Retriever({**lexical.index, "dense": pack_dense(vectors[:3], 1.0)})
+
+
+def test_the_rerank_section_round_trips_and_scores_with_exact_integer_arithmetic(retriever):
+    import numpy as np
+
+    from brasa.retrieval import QUERY_LEVELS, decode_rerank, pack_rerank, quantize_query, rerank_score
+
+    rng = np.random.default_rng(1)
+    w, b = rng.normal(size=24) * 3.0, 0.25
+    dec = {"weight": 4.0, "retriever_weight": 6.0, "kind": "score"}
+    section = pack_rerank(w, b, k=6, max_question_tokens=24, max_fact_tokens=48, decoding=dec)
+    assert section["version"] == 1 and section["dim"] == 24 and section["k"] == 6 and section["pooling"] == "last"
+    assert (section["max_question_tokens"], section["max_fact_tokens"]) == (24, 48) and section["decoding"] == dec
+    assert section["scale"] == float(np.abs(w).max()) / QUERY_LEVELS
+    assert max(abs(x) for x in section["weight"]) == QUERY_LEVELS, "the largest weight uses the whole int16 range"
+    assert all(type(x) is int for x in section["weight"]), "a JSON list of plain ints"
+    assert np.abs(np.asarray(section["weight"]) * section["scale"] - w).max() <= section["scale"] / 2 + 1e-12
+
+    section = json.loads(json.dumps(section))  # survives the JSON file
+    decoded = decode_rerank(section)
+    assert decoded["wq"].dtype == np.int64 and decoded["factor"] == section["scale"] / QUERY_LEVELS
+    assert decoded["bias"] == b and decoded["k"] == 6 and decoded["decoding"] == dec
+
+    h = rng.normal(size=24)
+    h = (h / np.linalg.norm(h)).astype(np.float32)
+    s = rerank_score(h, decoded)
+    qi = [int(x) for x in quantize_query(h)]
+    assert s == sum(int(a) * c for a, c in zip(section["weight"], qi, strict=True)) * decoded["factor"] + b
+    assert abs(s - (float(w @ h.astype(np.float64)) + b)) < 1e-4, "the int16 head is the float head, to 1e-4"
+
+    zero = pack_rerank(np.zeros(4), -1.0, decoding=dec)  # an all-zero head: scale falls back to 1, score is b
+    assert zero["scale"] == 1.0 and rerank_score(h[:4], decode_rerank(zero)) == -1.0
+
+    assert retriever.rerank is None, "no section, no reranker"
+    with_head = Bm25Retriever({**retriever.index, "rerank": section})
+    assert with_head.rerank is not None and with_head.rerank["k"] == 6
+    assert "rerank" not in retriever.index
+    with pytest.raises(ValueError, match="unsupported rerank"):
+        decode_rerank({**section, "version": 2})
+    with pytest.raises(ValueError, match="dim weights"):
+        decode_rerank({**section, "dim": 25})
