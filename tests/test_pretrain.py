@@ -59,6 +59,17 @@ def test_the_corpus_is_every_line_between_bos_and_eos_and_is_cached(tmp_path, te
     assert np.array_equal(encode_files([str(text)], tmp_path / "corpus" / "tokenizer.json", workers=2), ids)
 
 
+def test_a_larger_corpus_can_reuse_the_tokenizer_of_a_smaller_one(tmp_path, text):
+    tok, _, meta = prepare_corpus(pre_config(tmp_path, text), tmp_path / "small")
+    bigger = tmp_path / "bigger.txt"
+    bigger.write_text(text.read_text(encoding="utf-8") * 2, encoding="utf-8")
+    cfg = pre_config(tmp_path, bigger, tokenizer=str(tmp_path / "small" / "tokenizer.json"), data_dir=None)
+    tok2, ids2, meta2 = prepare_corpus(cfg, tmp_path / "big")
+    assert tok2.merges == tok.merges and meta2["tokens"] == len(ids2) > meta["tokens"]
+    assert meta2["tokenizer"]["reused_from"] == cfg.tokenizer
+    assert meta2["tokenizer"]["plus_data_dir"] == meta["tokenizer"]["plus_data_dir"], "provenance carried over"
+
+
 def test_window_batches_are_a_pure_function_of_seed_and_step():
     ids = np.arange(1000, dtype=np.uint16)
     x, y = window_batch(ids, 900, 16, 4, seed=0, step=3)

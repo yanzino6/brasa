@@ -72,6 +72,7 @@ class PretrainConfig:
     vocab_size: int = DEFAULT_VOCAB_SIZE
     block_size: int = DEFAULT_BLOCK_SIZE
     tokenizer_mb: float = 8.0
+    tokenizer: str | None = None  # reuse this tokenizer.json (e.g. of a smaller corpus) instead of training one
     val_fraction: float = 0.005
     seed: int = 0
     device: str = "auto"
@@ -154,13 +155,24 @@ def prepare_corpus(cfg: PretrainConfig, corpus_dir: Path) -> tuple[BPETokenizer,
         raise ValueError("token ids are stored as uint16")
     corpus_dir.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
-    texts: list[str] = []
-    for path in cfg.text:
-        texts += read_head(path, int(cfg.tokenizer_mb * 1e6))
-    if cfg.data_dir:
-        texts += tokenizer_texts(load_dataset(cfg.data_dir))
-    tok = BPETokenizer.train(texts, cfg.vocab_size)
-    tok.save(tok_path)
+    if cfg.tokenizer:  # the same tokenizer as another corpus, so that only the amount of text changes
+        tok = BPETokenizer.load(cfg.tokenizer)
+        tok.save(tok_path)
+        source = Path(cfg.tokenizer).parent / "corpus.json"
+        before = json.loads(source.read_text(encoding="utf-8")).get("tokenizer", {}) if source.exists() else {}
+        tokenizer_meta = {**before, "vocab_size": tok.vocab_size, "merges": len(tok.merges),
+                          "reused_from": str(cfg.tokenizer)}
+    else:
+        texts: list[str] = []
+        for path in cfg.text:
+            texts += read_head(path, int(cfg.tokenizer_mb * 1e6))
+        if cfg.data_dir:
+            texts += tokenizer_texts(load_dataset(cfg.data_dir))
+        tok = BPETokenizer.train(texts, cfg.vocab_size)
+        tok.save(tok_path)
+        tokenizer_meta = {"vocab_size": tok.vocab_size, "merges": len(tok.merges),
+                          "trained_on_mb_per_file": cfg.tokenizer_mb, "plus_data_dir": cfg.data_dir,
+                          "seconds": round(time.time() - t0, 1)}
     t1 = time.time()
     ids = encode_files(cfg.text, tok_path, cfg.workers)
     np.save(ids_path, ids)
@@ -171,9 +183,7 @@ def prepare_corpus(cfg: PretrainConfig, corpus_dir: Path) -> tuple[BPETokenizer,
             manifests[str(m)] = json.loads(m.read_text(encoding="utf-8"))
     meta = {
         "text_files": [{"path": p, "bytes": Path(p).stat().st_size} for p in cfg.text],
-        "tokenizer": {"vocab_size": tok.vocab_size, "merges": len(tok.merges),
-                      "trained_on_mb_per_file": cfg.tokenizer_mb, "plus_data_dir": cfg.data_dir,
-                      "seconds": round(t1 - t0, 1)},
+        "tokenizer": tokenizer_meta,
         "tokens": int(len(ids)), "encode_seconds": round(time.time() - t1, 1), "manifests": manifests,
     }
     meta_path.write_text(json.dumps(meta, indent=1) + "\n", encoding="utf-8")
@@ -334,6 +344,9 @@ def parse_args(argv=None) -> PretrainConfig:
     ap.add_argument("--block-size", type=int, default=d.block_size)
     ap.add_argument("--tokenizer-mb", type=float, default=d.tokenizer_mb,
                     help="megabytes of every text file the tokenizer is trained on")
+    ap.add_argument("--tokenizer", default=None,
+                    help="reuse this tokenizer.json (e.g. the corpus/tokenizer.json of an earlier, smaller corpus) "
+                         "instead of training one; only the amount of text then changes")
     ap.add_argument("--seed", type=int, default=d.seed)
     ap.add_argument("--device", default=d.device, choices=["auto", "mps", "cuda", "cpu"])
     ap.add_argument("--compile", default=d.compile, choices=["auto", "on", "off"])
