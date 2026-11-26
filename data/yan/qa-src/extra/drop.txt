@@ -1,0 +1,281 @@
+Diz aí a disciplina universitária dos algoritmos em C do Yan.
+Que assuntos de ciência da computação Yan praticou programando em C?
+Me dá um mapa dos assuntos nos exercícios em C do Yan.
+Me explica o que foi entregue em partes pelo grupo do Yan no ARMv7-A.
+Que bagagem técnica de hardware o ARMv7-A comprova no Yan?
+At what point does the account of Yan's working life stop?
+Quantos anos o Yan tem?
+In what field did Yan develop Isabela, and for whom?
+Explica o jogo de palavras no nome do Brasa.
+I want to check Yan's authorship: what did he verifiably do in BreaKHis?
+Quais aumentos de microscópio aparecem nas imagens do BreaKHis?
+Me fala o tamanho da base do BreaKHis em imagens.
+De todas as imagens malignas do teste do BreaKHis, que fração o VGG16 apanhou?
+Of all the malignant images in the BreaKHis test, what fraction did VGG16 catch?
+De todas as imagens benignas do teste do BreaKHis, que fração o VGG16 reconheceu como benignas?
+Qual a capacidade do VGG16 de identificar os casos benignos no teste do BreaKHis?
+Of all the benign images in the BreaKHis test, what fraction did VGG16 recognise as benign?
+Me dá o desempenho completo do ResNet50 nas imagens de teste do BreaKHis.
+BreaKHis serve de evidência de quê na carreira do Yan?
+What is BreaKHis evidence of in Yan's career?
+Fala um pouco do BookED, o trabalho universitário do Yan.
+Yan, descreve a modelagem em grafo do BookED.
+Yan, descreve o início da sua codificação de Huffman.
+Fala da parte de contagem de frequências do Huffman do Yan.
+Me dá um panorama dos temas que o Yan treinou em C na Programação II.
+Me dá exemplos de conteúdos que o Yan resolveu em Programação II.
+Me conta o que tem nas respostas do Yan em Programação II.
+Qual a essência do SmartSide CRM?
+Quando Yan entrou e quando saiu da empresa do SmartSide CRM?
+Quanto tempo durou a passagem do Yan pela empresa dona do SmartSide CRM?
+De quem é a propriedade do SmartSide CRM?
+In which month did Yan start at the SmartSide CRM company?
+Inside which company was SmartSide CRM born?
+Qual o objetivo central do SmartSide CRM como produto?
+From where you stand, what is the central goal of SmartSide CRM?
+O Yan chegou ao SmartSide CRM com o produto já maduro ou ainda jovem?
+Did Yan arrive at SmartSide CRM when the product was mature or still young?
+Que cargo o Yan exercia na equipe do SmartSide CRM?
+Pelo que o Yan era responsável dentro do time do SmartSide CRM?
+Yan trabalhava sozinho ou em time no SmartSide CRM, e em quê?
+Em quais temas Yan se aprofundou ao desenvolver o SmartSide CRM?
+Quais assuntos o Yan priorizava no trabalho com o SmartSide CRM?
+Em que consistia o trabalho do Yan no SmartSide CRM?
+Yan liderava o SmartSide CRM ou era parte do time de desenvolvimento?
+Perfil de atuação do Yan no SmartSide CRM, qual era?
+Quais tipos de tarefas o Yan pegava no SmartSide CRM?
+What title did Yan hold on the SmartSide CRM team?
+Within the SmartSide CRM team, what was Yan responsible for?
+What did Yan's job on SmartSide CRM consist of?
+At which points of SmartSide CRM was Yan most involved?
+What types of tasks did Yan pick up in SmartSide CRM?
+Que trabalho concreto o Yan deixou registrado no SmartSide CRM?
+Quais recursos do SmartSide CRM o Yan desenvolveu ou consertou?
+Cite as realizações técnicas do Yan no SmartSide CRM.
+Conta aí o que ficou pronto graças ao Yan no SmartSide CRM.
+Fala o que o Yan construiu de mais relevante no SmartSide CRM.
+Resumo do que o Yan produziu no SmartSide CRM, grandes e pequenas coisas.
+Quando algo dava errado no SmartSide CRM, como o Yan descobria a causa?
+When something broke in SmartSide CRM, how did Yan find the cause?
+Que alterações estruturais de dados o Yan versionou no SmartSide CRM?
+What database scripts did Yan create for SmartSide CRM?
+Além do Yan, outras pessoas participaram da construção do SmartSide CRM?
+Chamar o Yan de criador do SmartSide CRM seria exato? Por quê?
+Besides Yan, did other people take part in building SmartSide CRM?
+O que um usuário encontra ao abrir o SmartSide CRM?
+Dá pra várias empresas usarem o mesmo SmartSide CRM sem ver os dados umas das outras?
+Can several companies use the same SmartSide CRM without seeing each other's data?
+Existe um seletor pra mudar de empresa no SmartSide CRM?
+Is there a selector to change company in SmartSide CRM?
+O SmartSide CRM foi construído em cima de quê?
+What was SmartSide CRM built on top of?
+Com que tecnologias foi feita a parte do SmartSide CRM em que Yan atuou?
+Na interface do SmartSide CRM, com quais tecnologias Yan trabalhou?
+O que o SmartSide CRM usa coincide com o que Yan usou nele?
+Que tecnologias o Yan lista como experiência dele no SmartSide CRM?
+Que interface de programação o SmartSide CRM usa para acessar o WhatsApp?
+What programming interface does SmartSide CRM use to reach WhatsApp?
+Qual foi a contribuição de Yan para que a regra de acesso fosse uniforme no SmartSide CRM?
+Explique o que, no sistema de acesso atual do SmartSide CRM, não pertence ao Yan.
+Me conta por que a ordenação por horário da última mensagem foi um obstáculo no SmartSide CRM.
+Fala da correção de campanha com template aprovado pela Meta que Yan fez no SmartSide CRM.
+Me conta onde Yan botou a mão na integração com a Meta dentro do SmartSide CRM.
+Which messaging platform did Yan integrate SmartSide CRM with, and in which features?
+Fala o padrão que se repete nas contribuições de Yan ao SmartSide CRM.
+Resume pra mim o carrinho ESP32-CAM, em poucas palavras.
+Nunca ouvi falar do carrinho ESP32-CAM do Yan, o que ele é?
+Ei, o que é o tal carrinho ESP32-CAM que aparece no portfólio do Yan?
+What's the ESP32-CAM car on Yan's portfolio all about?
+Never heard of Yan's ESP32-CAM car, so what exactly is it?
+Linha do tempo das contribuições do Yan no código do carrinho ESP32-CAM, por favor.
+Mostra os tipos de commit que o Yan fez no carrinho com ESP32-CAM.
+Sou recrutador e preciso confirmar o cargo de liderança do Yan na CT Junior, o local e as datas.
+Fala do cargo de coordenação do Yan na CT Junior: nome, cidade e meses.
+Conta qual foi a função gerencial do Yan na CT Junior, onde e quando.
+When did Yan lead software development at CT Junior?
+Explique o passo a passo de um projeto sob a gestão do Yan na CT Junior.
+Fale do método de gestão de projetos do Yan na CT Junior.
+Quero entender o tamanho da responsabilidade do Yan sobre os projetos como líder na CT Junior.
+What part of the calendar does Yan have both jobs listed, CT Junior and smartside AI?
+Which months does Yan's calendar share between the CT Junior management role and smartside AI?
+Sou recrutador e quero a função técnica inicial do Yan na CT Junior, com local e datas.
+Fala das datas e da cidade do período em que o Yan foi dev na CT Junior.
+Me diz função, cidade e janela de tempo do Yan como programador na CT Junior.
+Resuma os projetos de programação do Yan ligados à CT Junior.
+What is GJDB made with?
+Under which account and platform are GJDB's sources?
+Me diz em que a Isabela ajuda o consultor a chegar mais preparado.
+Conta pra mim a contribuição de engenharia do Yan na Isabela.
+Fala da troca de API de WhatsApp que o Yan fez na Isabela.
+What is Isabela built with?
+Me dá o cardápio completo de ações que a Isabela pode disparar.
+Explica o que a Isabela faz no sistema além de responder no chat.
+Yan Simmer mora em qual lugar do Brasil?
+Em quais momentos do ciclo de vida de um sistema o Yan Simmer já ganhou experiência?
+At which moments of a system's life cycle has Yan Simmer gained experience?
+Me fala dos exercícios de Python que o Yan resolveu na cadeira de IA em saúde.
+Queria entender o conteúdo prático da disciplina de saúde que Yan cursou na UFES.
+Me diz como está guardado o material das atividades de saúde computacional do Yan.
+Me explica o experimento de classificação em dados de mama que o Yan fez na UFES.
+Resume em poucas palavras o que o ProjetoPiloto faz.
+Explique pra um leigo o que é o ProjetoPiloto.
+Detalhe a arquitetura tecnológica do ProjetoPiloto.
+Sou gestor de operações e queria saber como o Yan usa IA no dia a dia de uma empresa.
+Fala das integrações que os agentes do Yan fazem com outros sistemas.
+Dá um exemplo do portfólio do Yan na frente de produtos digitais.
+Me mostra que projeto exemplifica cada área de atuação do Yan.
+Mostre como cada projeto do Yan se encaixa nas áreas de serviço.
+Which areas of a CT Junior client's institutional site did Yan put his hands on?
+Entre as páginas de contato do cliente da CT Junior, qual foi o envolvimento do Yan?
+Páginas de contato de cliente da CT Junior: qual foi a parte do Yan?
+Among the CT Junior client's contact pages, what was Yan's involvement?
+Me fala da graduação do Yan: curso, universidade e situação atual.
+Até quando o Yan espera concluir a graduação?
+On what date does Yan count on getting his diploma?
+Me fala do que o Yan vê sobre como construir software na graduação.
+Sou professor e queria saber o foco acadêmico do Yan.
+Conte o conteúdo da graduação em computação do Yan.
+Fale do que o Yan praticou nas entregas da universidade.
+Me enumera as disciplinas a que os trabalhos do Yan pertencem.
+Queria ver como Yan conecta a saída de um programa na entrada de outro.
+Preciso do endereço de correio eletrônico do Yan Simmer pra um convite.
+Which handle does Yan go by on GitHub?
+Preciso do ano em que o Yan trabalhou na Nina para um formulário.
+Por que a Nina pede o e-mail do contato?
+Why does Nina ask for the contact's email?
+Me fala sobre a parte de telefones nos fluxos de automação da Nina.
+Queria saber o que muda na Nina quando o contato finalmente responde a primeira mensagem.
+Contribuição do Yan no comportamento comercial da Nina, em poucas palavras.
+Resumo do que o Yan definiu sobre origem de informação na Nina.
+Resuma a intenção do Yan sobre relacionamentos na Nina.
+Descreva a postura do Yan com os relacionamentos comerciais na Nina.
+Resuma pra mim o experimento de lesões de pele do Yan chamado PAD-UFES-20.
+Explica o PAD-UFES-20 pra um cliente que não é da área de tecnologia.
+Fala sobre o PAD-UFES-20 como um todo: quem fez e o que classifica.
+Conta a história resumida do PAD-UFES-20.
+Explique a lógica por trás da sétima categoria do PAD-UFES-20.
+Estou curioso sobre a motivação da classe SEM no PAD-UFES-20.
+Fala a data aproximada e a origem acadêmica do PAD-UFES-20.
+Me diz em que turma o PAD-UFES-20 foi proposto.
+Preciso saber o semestre letivo do PAD-UFES-20 para o meu relatório.
+Onde o Yan botou a mão no PAD-UFES-20?
+Resuma em lista o que o Yan comprovadamente produziu no PAD-UFES-20.
+Fala da contribuição do Yan na infraestrutura de dados do PAD-UFES-20.
+Explique, em termos simples, o que o Yan fez no pipeline que liga imagens e conjuntos do PAD-UFES-20.
+Descreva a ponte que o Yan afirma ter construído entre imagens, metadados e conjuntos no PAD-UFES-20.
+Fala do trabalho do Yan com as variações artificiais de imagem do PAD-UFES-20.
+Explique, em termos práticos, o trabalho do Yan com dados sintéticos de rejeição no PAD-UFES-20.
+Descreva o que o Yan relata ter feito ao criar imagens sintéticas para a classe SEM do PAD-UFES-20.
+Me conta a atuação do Yan na criação e no registro das imagens sintéticas do PAD-UFES-20.
+Resuma o envolvimento do Yan com a classe de rejeição do PAD-UFES-20.
+Descreve como o Yan examinou diferenças entre as lesões nos números do PAD-UFES-20.
+Explique a parte de interpretação de desempenho do PAD-UFES-20 que cabe ao Yan.
+Resuma a atuação do Yan na etapa de leitura de resultados do PAD-UFES-20.
+What is PAD-UFES-20 built with?
+Fala dos tipos de transformação do gerador SEM do PAD-UFES-20, incluindo as combinações entre eles.
+Me fala por que variar as transformações não basta para dizer que o PAD-UFES-20 trata entradas reais inválidas.
+Sou avaliador técnico e queria conferir quantas amostras tem cada conjunto do PAD-UFES-20 na execução registrada.
+Me mostra o que ficou registrado sobre gente compartilhada entre treino, validação e teste no PAD-UFES-20.
+Sou cientista de dados e queria o cronograma de treino do PAD-UFES-20: fases e número de épocas.
+Me explica a composição do conjunto de avaliação do PAD-UFES-20, classe por classe.
+O que o Yan fez, de fato, nos agentes da prospecção inteligente?
+Quero saber se o Yan só opinou ou construiu os agentes da prospecção inteligente.
+Me diz em que o Yan colocou a mão nos agentes de prospecção.
+Resume em uma frase a função do Yan nos agentes de prospecção.
+How involved was Yan with the intelligent prospecting agents?
+In one sentence, what was Yan's function on the intelligent prospecting agents?
+Me dá uma visão geral do seer.app, por favor.
+Fala um pouco da plataforma seer.app para quem trabalha com dados.
+Me conta a história de um cliente desde que entra no seer.app.
+O que significa Yan ter sido gerente no seer.app, na prática?
+Queria saber a data aproximada do trabalho do Yan no seer.app e a empresa.
+Fala da época em que Yan trabalhou no seer.app: ano, cargo e firma.
+Me diz o ano, o empregador e os dois títulos do Yan no seer.app.
+Preciso das datas de autoria do Yan no seer.app para um relatório.
+Em cima de quais peças de software o seer.app foi construído?
+Explica a parte visual do seer.app: linguagem usada e o que ela desenha.
+Quando alguém monta um relatório no seer.app, o que precisa escolher?
+Fala de como um relatório do seer.app é especificado.
+Me conta o que cada relatório do seer.app carrega como parâmetros.
+Enumera as áreas funcionais do seer.app com participação do Yan.
+Parts of the seer.app product Yan touched?
+In which parts of seer.app does Yan show up repeatedly?
+Gostaria de saber se Yan participou do passo a passo de entrada e conexões do seer.app.
+Me explica a contribuição do Yan pra quem está começando no seer.app e precisa conectar suas bases.
+Pra vaga full stack, queria entender o que Yan fez na ativação de organizações e conexão de fontes do seer.app.
+Me conta de quais funcionalidades do cotidiano do seer.app Yan participou.
+Queria saber em que Yan mexeu na camada visual para o uso rotineiro do seer.app.
+Explique como Yan colaborou com a forma de exibir informações ao usuário do seer.app.
+Eu sou designer e queria entender onde Yan interveio na parte de apresentação do seer.app.
+Me fala o que Yan fez para os relatórios do seer.app saírem com os dados da plataforma.
+Preciso entender onde Yan entra na cadeia que gera e dispara os relatórios do seer.app.
+Para uma vaga de engenharia, queria saber como Yan participou da emissão de relatórios do seer.app.
+Explique o envolvimento de Yan com a geração de documentos e o disparo deles no seer.app.
+Gostaria de entender o papel de Yan no elo entre os dados e os relatórios automáticos do seer.app.
+Conta como Yan ajudou o relatório a sair da base de dados e chegar ao destino no seer.app.
+Explain Yan's involvement with generating documents and sending them out in seer.app.
+Ligação do seer.app com CRM externo: onde ficou o trabalho de Yan?
+Dê exemplos de sites e sistemas Next.js nos quais o Yan participou.
+Resume pra mim os projetos de Yan com Next.js, um por um.
+Me mostra a variedade de projetos Next.js do Yan, do sistema ao site.
+Quais tarefas do seer.app o Yan resolveu escrevendo código Django?
+Me explica a parte de ações das agentes Isabela e Nina que passou pelas mãos de Yan.
+Explica o elo entre a IA e as operações comerciais nas agentes de IA em que Yan trabalhou.
+Me fala da atuação de Yan com campanhas por WhatsApp no CRM.
+Estou curioso sobre a experiência de Yan com aplicativo de mensagens integrado a vendas.
+Qual era a infraestrutura de implantação dos sistemas que Yan ajudou a construir na smartside AI?
+Sobre qual infraestrutura funcionavam as soluções de IA de Yan na smartside AI?
+Ao trabalhar na smartside AI, Yan viu seus sistemas operando em que infraestrutura?
+From an infrastructure point of view, how were Yan's solutions at smartside AI operated?
+What infrastructure did Yan's AI solutions at smartside AI run on?
+Preciso da linha do tempo de carreira do Yan Simmer com onde ele esteve e em que função.
+Descreva como o Yan organizava o trabalho do time na CT Junior quando era gerente, e o período em que fez isso.
+Me resume o que o Yan entregou como programador na CT Junior e a janela em que isso aconteceu.
+Preciso saber a escolaridade do Yan, a situação do curso e o que ele estuda nele.
+Me fala do curso do Yan, desde quando ele está nele e de que forma ele vai além das aulas.
+Monta pra mim um quadro: o que o Yan praticou na graduação e em quais disciplinas.
+Lista as disciplinas do Yan que geraram trabalho prático e o que cada conjunto de trabalhos exercita.
+Me dá a lista de disciplinas por trás dos trabalhos práticos do Yan e o que esses trabalhos provam que ele sabe.
+Fala do que Yan praticou nos projetos da UFES e da origem deles no currículo.
+Fala, parceiro!
+Olá, prazer em conhecer
+Muito prazer!
+Saudações cordiais
+Alô, alguém aí?
+Howdy!
+Greetings, folks.
+Wassup!
+Alright, mate?
+Nice to meet you.
+Pleased to meet you
+Good to meet you
+Hello, nice to meet you
+Brilliant!
+Encerro nossa conversa aqui
+Cuide de você
+Fique bem
+Fiquem bem
+Adeus
+Estou de saída
+Signing off
+Peace out
+Take care
+Farewell
+So long
+Cheerio
+Adieu
+Mostre suas funcionalidades
+Por onde eu começo?
+Por onde começar?
+Por onde devo começar?
+Preciso de instruções
+Descreva suas funcionalidades
+Show me your features
+Show your features
+Show me the menu
+Show the menu
+How do I start?
+Where do I start?
+Where to begin?
+How do I begin?
+Describe your capabilities
