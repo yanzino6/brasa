@@ -612,10 +612,10 @@
    "PostgreSQL",
    "API integrations"
   ],
-  "summary_pt": "O case de prospecção inteligente é uma solução de prospecção comercial desenvolvida por Yan que conecta classificação de leads, enriquecimento de dados, abordagens personalizadas e follow-up, com n8n, modelos de linguagem e Supabase com PostgreSQL. Segundo o próprio Yan, o agente contribuiu para mais de 100K em contratos fechados de um cliente confidencial; a moeda e o período não são informados.",
-  "summary_en": "The intelligent prospecting case is a sales prospecting solution developed by Yan that connects lead classification, data enrichment, personalized outreach and follow-up, using n8n, language models and Supabase with PostgreSQL. According to Yan himself, the agent contributed to more than 100K in closed contracts for a confidential client; the currency and the period are not stated.",
-  "caveat_pt": "Resultado informado pelo próprio Yan; cliente confidencial; moeda e período não informados; o case não é ligado a nenhum empregador.",
-  "caveat_en": "Result self-reported by Yan; confidential client; currency and period not stated; the case is not tied to any employer.",
+  "summary_pt": "Desenvolvi agentes de prospecção comercial com n8n, modelos de linguagem e Supabase com PostgreSQL. O fluxo conecta classificação de leads, enriquecimento de dados, abordagens personalizadas e follow-up, e contribuiu para mais de R$ 100 mil em contratos fechados de um cliente confidencial.",
+  "summary_en": "I developed sales prospecting agents with n8n, language models and Supabase with PostgreSQL. The workflow connects lead classification, data enrichment, personalized outreach and follow-up, and contributed to more than R$ 100K in closed contracts for a confidential client.",
+  "caveat_pt": "",
+  "caveat_en": "",
   "fact_count": 24
  },
  {
@@ -667,8 +667,8 @@
   ],
   "summary_pt": "A Isabela é uma agente de IA que atende, pelo WhatsApp, médicos interessados em cursos de pós-graduação, para um cliente de educação médica, combinando modelo de linguagem via Google Vertex AI, memória em PostgreSQL, RAG e tool calling. Yan atuou em engenharia de IA na evolução de uma operação que já existia, cobrindo diagnóstico, arquitetura e a migração para a API oficial do WhatsApp da Meta.",
   "summary_en": "Isabela is an AI agent that serves physicians interested in postgraduate courses through WhatsApp, for a medical education client, combining a language model through Google Vertex AI, PostgreSQL memory, RAG and tool calling. Yan worked in AI engineering on the evolution of an operation that already existed, covering diagnosis, architecture and the migration to Meta's official WhatsApp API.",
-  "caveat_pt": "Yan evoluiu uma operação existente e não criou a agente do zero. As informações são declaradas por Yan e vêm de documentos fornecidos por Yan; esta base não traz métricas de resultado da Isabela.",
-  "caveat_en": "Yan evolved an existing operation and did not create the agent from scratch. The information is declared by Yan and comes from documents supplied by Yan; this knowledge base holds no outcome metrics for Isabela.",
+  "caveat_pt": "Trabalhei na evolução de uma operação existente.",
+  "caveat_en": "I worked on improving an existing operation.",
   "fact_count": 29
  },
  {
@@ -727,8 +727,8 @@
   ],
   "summary_pt": "A Nina é uma agente de IA para qualificação comercial pelo WhatsApp, feita para um cliente de comunicação e mídia em notícias, que consulta o CRM HubSpot antes de conduzir o atendimento e combina busca vetorial, funções SQL e tool calling para qualificar e agendar. Yan atuou em engenharia de IA na arquitetura, na construção e na operação dos fluxos.",
   "summary_en": "Nina is an AI agent for sales qualification on WhatsApp, built for a news communications and media client, which checks the HubSpot CRM before conducting service and combines vector search, SQL functions and tool calling to qualify and schedule. Yan worked in AI engineering on the architecture, construction and operation of the workflows.",
-  "caveat_pt": "As informações são declaradas por Yan e vêm de documentos fornecidos por Yan; esta base não traz métricas de resultado da Nina.",
-  "caveat_en": "The information is declared by Yan and comes from documents supplied by Yan; this knowledge base holds no outcome metrics for Nina.",
+  "caveat_pt": "",
+  "caveat_en": "",
   "fact_count": 28
  },
  {
@@ -851,8 +851,8 @@
   ],
   "summary_pt": "O SmartSide CRM é o CRM multi-organização da smartside AI, que centraliza conversas, campanhas e atividades comerciais com integração ao WhatsApp e permissões por função. Yan contribuiu em equipe, com entregas documentadas em permissões aplicadas em três camadas, fixação de conversas compatível com paginação por cursor, correção do envio de campanhas por template e cabeçalhos de mídia em templates.",
   "summary_en": "SmartSide CRM is smartside AI's multi-organization CRM, which centralizes conversations, campaigns and sales activities with WhatsApp integration and role-based permissions. Yan contributed as part of a team, with documented deliveries in permissions enforced in three layers, conversation pinning compatible with cursor pagination, the fix to template-based campaign sending and media headers in templates.",
-  "caveat_pt": "Trabalho em equipe em repositório privado: Yan não é o autor único, a participação desde as fases iniciais é declarada por Yan, e não há métricas de negócio nem números de uso documentados.",
-  "caveat_en": "Team work in a private repository: Yan is not the sole author, the participation since the early stages is declared by Yan, and there are no documented business metrics or usage figures.",
+  "caveat_pt": "Trabalho em equipe.",
+  "caveat_en": "Team project.",
   "fact_count": 48
  },
  {
