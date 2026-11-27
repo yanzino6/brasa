@@ -58,8 +58,8 @@ def test_final_rows_and_a_lexical_retriever_are_described():
         c["evaluation"]["float32"]["full"]["open_book_retrieved"]["test"]
     c["evaluation"]["float32"]["decoding"] = {}
     text = card_script.render(c, (ROOT / "MODEL_CARD.template.md").read_text(encoding="utf-8"))
-    assert "held-out (final, read once) | 1210 | 30.0%" in text
-    assert "Breakdown of open-book, retrieved facts only, float32, held-out (final, read once):" in text
+    assert "held-out (final) | 1210 | 30.0%" in text
+    assert "Breakdown of open-book, retrieved facts only, float32, held-out (final):" in text
     assert "Retriever used in the open-book rows: BM25 over the facts" in text
     assert "No ranking prior was chosen" in text
     assert "The weights start random and the only training data is the question corpus" in text
@@ -107,7 +107,8 @@ def test_a_distillation_teacher_is_disclosed_twice():
     assert "a teacher (`intfloat/multilingual-e5-base` at revision `d1287505`, 2 epochs" in text
     assert "KL weight 1.0" in text
     assert "The teacher is not shipped, its weights are not used and Brasa's weights still start random" in text
-    assert "first for 80.2% of the held-out test questions" in text and "(not a Brasa result)" in text
+    assert "first for 80.2% of the held-out test questions that have one gold fact" in text
+    assert "(not a Brasa result, and not the same questions as Brasa's figures above" in text
     plain = card_script.render(card(), (ROOT / "MODEL_CARD.template.md").read_text(encoding="utf-8"))
     assert "outside model" not in plain and "teacher" not in plain
 

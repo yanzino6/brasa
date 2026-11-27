@@ -114,8 +114,9 @@ fact among its first hits.
 {{breakdown_tables}}
 
 The held-out test questions were also used to choose between training settings, so the test rows are
-optimistic by selection; the "final" rows, when present, come from a slice of questions that was read once,
-for this card.
+optimistic by selection; the "final" rows, when present, come from a slice of questions on which no training
+choice of this model was made. It is read once per released model; an earlier release may have read the same
+slice (the repository README says which).
 
 Quantisation: {{quantisation_note}}
 

@@ -181,7 +181,7 @@ def model_index(card: dict) -> list[str]:
         return []
     lines = ["model-index:", f"  - name: {yaml_str(name)}", "    results:",
              "      - task:", "          type: question-answering", "          name: Question answering (open-book)",
-             "        dataset:", f"          name: {yaml_str('Brasa held-out questions, final split (read once)')}",
+             "        dataset:", f"          name: {yaml_str('Brasa held-out questions, final split')}",
              "          type: brasa-qa-final", "        metrics:"]
     for key, label in (("em", "exact_match"), ("f1", "f1")):
         if split.get(key) is not None:

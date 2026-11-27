@@ -16,7 +16,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SPLIT_NAMES = {"seen": "seen (training)", "val": "held-out (validation)", "test": "held-out (test)",
-               "final": "held-out (final, read once)"}
+               "final": "held-out (final)"}
 MODE_NAMES = {
     "open_book": "open-book, free", "closed_book": "closed-book, free",
     "open_book_constrained": "open-book, any curated sentence",
@@ -241,9 +241,12 @@ def distillation_note(training: dict) -> str:
         return ""
     t = d.get("teacher") or {}
     recall = (t.get("recall") or {}).get("test") or {}
-    reference = (f" For reference, the teacher itself finds the gold fact first for {pct(recall.get('recall@1'))} of "
-                 f"the held-out test questions and among the first four for {pct(recall.get('recall@4'))} "
-                 "(not a Brasa result).") if recall else ""
+    folds = f" (mean of its {t['folds']} cross-fitted folds)" if t.get("folds") else ""
+    n = f" ({recall['n']:,})" if recall.get("n") else ""
+    reference = (f" For reference, the teacher itself{folds} finds the gold fact first for {pct(recall.get('recall@1'))} "
+                 f"of the held-out test questions that have one gold fact{n} and among the first four for "
+                 f"{pct(recall.get('recall@4'))} (not a Brasa result, and not the same questions as Brasa's figures "
+                 "above, which also count multi-fact questions).") if recall else ""
     revision = f" at revision `{str(t['revision'])[:8]}`" if t.get("revision") else ""
     return (f" Distillation: during training only, a teacher (`{t.get('model')}`{revision}, {t.get('epochs')} epochs of "
             f"fine-tuning on the training questions alone) scored the training questions against the facts, and the "
@@ -280,7 +283,7 @@ def render(card: dict, template: str) -> str:
             "exist and none of these numbers is a result of the released model."
             if corpus.get("fictional") else ""),
         "retrieval_note": (
-            f"Open-book, held-out test questions: the retriever returned the gold facts for "
+            f"Open-book with free decoding, held-out test questions: the retriever returned the gold facts for "
             f"{pct(test['retrieval_hit'])} of the in-scope questions; exact match was "
             f"{pct(test['em_when_gold_retrieved'])} when it did and {pct(test['em_when_gold_missed'])} when it "
             f"did not." if "em_when_gold_retrieved" in test else ""),
@@ -294,8 +297,10 @@ def render(card: dict, template: str) -> str:
         else None,
         "data_note": (
             f"{data['facts']} facts in {data['topics']} topics, each in Portuguese and English; "
-            f"{data['splits']['train']['n']} training, {data['splits']['val']['n']} validation and "
-            f"{data['splits']['test']['n']} test question/answer records "
+            f"{data['splits']['train']['n']} training, {data['splits']['val']['n']} validation, "
+            f"{data['splits']['test']['n']} test"
+            + (f" and {data['splits']['final']['n']} final" if (data['splits'].get('final') or {}).get('n') else "")
+            + " question/answer records "
             f"({data['train_questions_per_fact_and_lang']['median']} training questions per fact and language, "
             f"median); {data['training_examples']['examples']:,} training examples of "
             f"{data['training_examples']['tokens']:,} tokens after open-book / closed-book expansion."
