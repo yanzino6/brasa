@@ -1038,3 +1038,296 @@ FINAL slice, read here for the first time and once for this model, runs on the C
 succeeds, `runs/logs/rel-4m.done` is created so that the queue does not repeat it. runs/final keeps the
 provisional copy without the final rows until the 12m release is decided.
 j4-12m-joint-pre: step 1000 of 6000 at 07:34 (validation EM 17.9, dense recall@1 34.2; j2 at the same step: 15.5 / 32).
+
+---
+
+## Entry 22 — 2026-11-15 — the unlogged queue results; metrics diagnostic: where the remaining errors are and what bounds them
+
+Unlogged results of the queue after entry 21 (held-out test n=1278, last checkpoint, site decoding `open_book_ranked`
+with the prior each run tuned on validation; fused retriever):
+
+| run | what changed (vs j2 = 4m, pretrained, joint) | gold in top 1 / 4 | ranked EM | closed EM |
+| --- | --- | ---: | ---: | ---: |
+| j2-4m-joint-pre | reference | 45.0 / 74.8 | 47.6 | 34.7 |
+| j2-4m-joint-pre-s1 | seed 1 | 44.7 / 74.4 | 48.0 | 31.9 |
+| h1-4m-mined | + 2 BM25-mined negatives | 44.4 / 75.4 | 46.2 | 34.0 |
+| s1-4m-ls10 | label smoothing 0.1 | 43.5 / 75.4 | 45.9 | 32.2 |
+| s2-4m-12k | 12,000 steps | 43.7 / 74.8 | 45.9 | 37.2 |
+| s3-4m-ob90 | open-book share 0.9 | 42.9 / 75.0 | 47.3 | 33.9 |
+| s4-4m-do0 | dropout 0 | 43.6 / 74.2 | 44.4 | 31.7 |
+| s5-4m-imp1 | importance sampling, power 1 | 43.9 / 75.8 | 45.9 | 35.0 |
+| j4-12m-joint | 12m, no pretraining | 40.2 / 70.5 | 43.1 | 32.6 |
+| j4-12m-joint-pre | 12m, pretrained (released) | 46.2 / 77.7 | 48.9 | 37.5 |
+
+None of the training knobs moves the ranked EM out of 44-49 (seed noise alone is 0.4 here); mined negatives,
+label smoothing and a longer schedule do not help. Only pretraining (+5.8 at 12m) and size (+1.3) are positive.
+**The plateau is not a hyper-parameter problem.**
+
+Diagnostic (one-off scripts, not kept; val+test only, the final slice was not read).
+
+1. Error taxonomy, j4-12m-joint-pre, ranked, single-fact questions (n=2012): correct 45.7%; gold not among the
+   4 retrieved 21.0%; gold at rank 2-4 but a sibling chosen 22.7%; gold at rank 1 but the reader chose another
+   5.6%; other answer shapes 2.9%; wrongly declined 2.2%. 85-90% of wrong facts are SAME-TOPIC siblings.
+   Reading 30 random errors: about 5 are arguable (the predicted sibling partly answers); the rest need a
+   meaning the model lacks ("what share of test images got the right category" = accuracy; "off the diagonal"
+   = the errors of a confusion matrix). Label noise is not the main problem.
+2. Bounds on the reader: a perfect choice among the 4 retrieved facts would give 71.0 val / 75.1 test (from
+   44.3 / 48.9); "replace a one-fact answer by the first hit" gives 45.6 / 48.7: with the prior, the reader
+   already equals its ranking. **The ranking is the lever** (+27 points of headroom inside the top 4 alone).
+3. Novelty (12m): EM 29.9 / 46.9 / 61.7 / 80.0 for questions sharing <0.2 / 0.2-0.35 / 0.35-0.5 / >0.5 of their
+   words with the nearest training phrasing of their fact (n = 408 / 1323 / 261 / 20).
+4. Training data is thinner than it looks: 11 distinct paraphrases per fact and language (the other 11 are
+   "... Por favor." / "... please" wrappers). Small talk: 40 per category and language; held-out small talk 26%.
+5. External reference (not part of Brasa; a measuring stick only): intfloat/multilingual-e5-base (278M,
+   pretrained), single-fact val+test, n=2012:
+   - zero-shot, fact text only: R@1/2/4/8 = 33.7 / 50.1 / 64.8 / 79.7
+   - zero-shot, kNN over the training questions: 54.0 / 70.1 / 83.8 / 92.0
+   - fine-tuned 2 epochs on the training pairs (in-batch negatives): 71.5 / 85.3 / 93.8 / 97.7
+   Brasa-12m's fused ranking on the same questions: 48.4 / 63.8 / 77.2 / -. So a 23x larger pretrained model gets
+   only +6 zero-shot (the test is genuinely hard), but the data supports about 72% top-1 for a model that knows
+   the language: the 23-point gap is semantic knowledge, not the labels.
+6. Data scaling (zero-shot e5 kNN, k random training paraphrases per fact and language):
+   k=2 / 4 / 8 / 11 -> R@1 38.2 / 44.5 / 50.3 / 54.0, R@4 66.5 / 74.2 / 81.3 / 83.8. About +6 points of top-1 per
+   doubling and not saturated at 11.
+
+Conclusion: the remaining errors come from (a) too few distinct training phrasings and (b) too little semantic
+knowledge in a 12M network pretrained on 104M tokens, both of which hurt the RANKING. Programme (a plan
+kept outside this repository): more and more diverse paraphrases with a contamination
+filter, distillation of a fine-tuned teacher into the retrieval head (needs the owner's decision: it changes
+the "from scratch" story), a re-ranking head over the top 8, more pretraining text, then small talk and
+refusal calibration; measurement additions (R@k/MRR, novelty bins, reference rows, a fresh final slice).
+
+---
+
+## Entry 23 — 2026-11-15 — step 1: ~30 new training paraphrases per fact and language (runs/data-full3); kind-balanced sampling
+
+Data (plan step 1). 32 writer agents (one per chunk of facts, sonnet) wrote 30 pt + 30 en NEW training questions per fact
+from inputs that held only the fact, its sibling facts and the 11 original training questions (runs/extra-q/inputs/; the
+held-out questions were never shown); 32 independent reviewers (opus) rewrote 6,514 of 32,500 (20%: specificity 2,549,
+scope 1,431, copy 1,356, subject 711, leak 489, language 344). Small talk: 100 per category and language (73 rewritten).
+Files: data/yan/qa-src/extra/. `scripts/build_corpus.py --extra-dir` (filters: equal to any held-out question; same first
+three words or word Jaccard >= 0.5 with a held-out question of the same fact, chit-chat category or held-out multi item
+containing the fact; duplicates; answer leaks; `drop.txt` from `scripts/check_extra.py`) -> runs/data-full3.
+- check_extra threshold calibrated, not guessed: e5-base cosine of each ORIGINAL training question to its nearest held-out
+  question of the same fact has median 0.912 (40% above 0.92, 2.2% above 0.97); for the NEW questions the median is 0.902
+  (0.7% above 0.97). The new questions are further from the held-out ones than the originals were. Threshold 0.97.
+- Kept 31,711 of 32,500 (dropped: similar to held-out 385, drop list 196, leak 178, equal to held-out 28, duplicate 2).
+  Training questions per fact and language: 11 -> median 41. Non-train records identical to data-full2 (3,738), ids unique.
+- Cheap prediction before training: zero-shot e5-base kNN over the training questions, single-fact val+test:
+  R@1/4 54.0/83.8 (data-full2) -> 63.3/88.6 (data-full3).
+- Independent review of the builder: no blocking issues; its four low findings fixed (multi-item guard, duplicate items,
+  leak test uses k, wrong JSON shapes). pytest 186 -> 190 with `--kind-weights` (below).
+
+Results, brasa-4m, the j2 recipe (pretrained, joint retrieval), 6000 steps, site decoding (prior tuned on val):
+
+| run | split | EM | gold top 1 / 4 | single | multi | meta | small talk | out-of-scope | refusal P / R |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| j2-4m-joint-pre (data-full2) | val | 41.9 | 41.1 / 70.8 | 41.9 | 19.1 | 27.3 | 22.0 | 80.5 | 0.65 / 0.80 |
+| x1-4m-pre (data-full3) | val | 62.4 | 64.4 / 91.3 | 67.0 | 0.0 | 65.9 | 38.0 | 70.7 | 0.84 / 0.71 |
+| x2-4m-kw (+ `--kind-weights multi=2.2,oos=2.2`) | val | **66.3** | 66.4 / 91.0 | 68.8 | 29.4 | 63.6 | 40.0 | 84.2 | 0.83 / 0.84 |
+| j2-4m-joint-pre | test | 47.6 | 45.0 / 74.8 | 46.0 | 23.5 | 56.8 | 20.0 | 85.5 | 0.74 / 0.87 |
+| x1-4m-pre | test | 63.3 | 63.7 / 89.6 | 68.1 | 1.5 | 63.6 | 30.0 | 72.7 | 0.87 / 0.73 |
+| x2-4m-kw | test | **62.7** | 63.1 / 87.5 | 65.2 | 17.6 | 61.4 | 28.0 | 83.6 | 0.85 / 0.84 |
+
+Paired bootstrap (scripts/analysis/paired.py): j2 -> x1 +20.5 val [+17.4, +23.5], +15.7 test [+12.8, +18.6], p < 1e-4 both;
+x1 -> x2 +3.9 val [+1.8, +6.1], p = 0.0006 (test -0.6, noise).
+
+Conclusions
+1. **Data was the bottleneck.** The same network and recipe gain 15-20 points of exact match from more varied training
+   phrasings; the gold fact is among the 4 sources shown for ~90% of held-out questions (was 71-75%).
+2. The extra single-fact data diluted multi-fact and out-of-scope examples (shares 3.1% / 7.3% -> 1.4% / 3.3%): multi-fact
+   answers vanished and refusals fell. Sampling by kind restores both (multi 0 -> 29 val, refusal recall 0.71 -> 0.84) and
+   is the recipe from here. Multi-fact on test (17.6) is still below j2 (23.5): 6 training phrasings per multi item; more
+   multi data is the obvious next lever. (The final slice has no multi questions.)
+3. Running: x2-12m-kw (the j4 recipe + data-full3 + kind weights).
+
+---
+
+## Entry 24 — 2026-11-15 — x2-12m-kw: the 12m model with the new data and kind weights; release candidate runs/final-12m-v2
+
+`runs/x2-12m-kw` = the j4 recipe (brasa-12m, pretrained from runs/pre-12m, joint retrieval, 6000 steps) on runs/data-full3
+with `--kind-weights multi=2.2,oos=2.2`; prior tuned on validation.
+
+| run | split | EM | F1 | gold top 1 / 4 | single | multi | meta | small talk | out-of-scope | refusal P / R | closed EM |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: |
+| j4-12m-joint-pre (released) | val | 44.3 | 59.8 | 43.6 / 73.7 | 43.6 | 22.1 | 31.8 | 36.0 | 82.9 | 0.58 / 0.84 | - |
+| x2-12m-kw | val | **70.8** | 79.7 | 70.2 / 92.0 | 72.7 | 32.4 | 79.5 | 56.0 | 84.2 | 0.88 / 0.84 | - |
+| j4-12m-joint-pre (released) | test | 48.9 | 63.5 | 46.2 / 77.7 | 47.8 | 23.5 | 43.2 | 16.0 | 91.8 | 0.75 / 0.92 | 37.5 |
+| x2-12m-kw | test | **67.4** | 77.5 | 66.2 / 89.8 | 69.7 | 25.0 | 72.7 | 32.0 | 86.4 | 0.86 / 0.87 | 46.5 |
+
+Paired: released -> x2-12m-kw +26.5 val [+23.6, +29.4], +18.5 test [+15.6, +21.3]; x2-4m-kw -> x2-12m-kw +4.5 val, +4.7 test
+(p <= 0.0002 all).
+
+Release candidate (gate passed: validation 70.8 against 44.3): `runs/q2.sh relfinal x2-12m-kw runs/final-12m-v2 j4-12m-joint-pre`,
+the FINAL slice read once for this model. Site decoding, final slice n=1210:
+
+| weights | EM | F1 | in-scope EM | right topic | gold top 1 / 4 | refusal P / R | unsupported numbers |
+| --- | ---: | ---: | ---: | ---: | ---: | --- | ---: |
+| released brasa-12m, int8 | 48.8 | 63.0 | 45.0 | 89.9 | 50.5 / 78.5 | 0.76 / 0.86 | 0 |
+| x2-12m-kw float32 | 70.2 | 78.5 | 69.1 | 94.6 | 72.1 / 93.2 | 0.84 / 0.82 | 0 |
+| **x2-12m-kw int8** (what the browser runs) | **70.3** | 78.5 | 69.2 | 94.6 | 72.1 / 93.1 | 0.84 / 0.82 | 0 |
+
+Engine parity OK on f16/i8 x js/wasm-simd (logits within 1.5e-5; greedy 8/8, constrained 24/24, dense 48/48, text checks 0
+mismatches); end to end 200/200 identical answers and retrieved facts (Node WASM vs Python). Speed unchanged (WASM SIMD
+1,168 tokens/s, int8 file 12.4 MB). retrieval.json grows from 6.9 MB to 10.2 MB (41 training questions per fact in the
+BM25 "questions" field). Refusal recall on the final slice is 0.82 against 0.86 (precision 0.84 against 0.76): the
+fixed-answer prior (entry 16) is the knob if recall matters more.
+
+Not yet done (needs the owner's go-ahead): sync into the site, README / model card text, Hugging Face upload, public repo push.
+
+---
+
+## Entry 25 — 2026-11-25 — the knowledge base changed (532 facts): corpus runs/data-full4; small-talk weight; larger pretraining
+
+State found after a 10-day pause. Another session (2026-11-17) synced runs/final-12m-v2 into public/brasa (not published
+elsewhere) and then EDITED THE KNOWLEDGE BASE: gjdb-004/005/006/016 and prospecting-008 rewritten (prospecting-008: "R$ 100
+mil", without the "according to Yan" caveat), gjdb-018..024 added (532 facts). The model on the site was trained on the old
+texts, so every model from here is trained on the 532-fact base.
+
+Corpus v4 (workflow `brasa-corpus-v4`; training-side writers never saw held-out questions — runs/extra-q/v4/make_inputs.py
+exports training positions only, merge_back.py writes them back and asserts the held-out positions are unchanged):
+- gjdb-018..024: 14 questions per fact and language by the ORIGINAL protocol (11 train / 1 val / 2 test+final; validate_facts
+  clean) + 30 extra training questions per fact and language.
+- Held-out review of the gjdb topic and prospecting-008 against the new texts: 16 of 150 held-out questions minimally
+  rewritten (12 now better answered by a new sibling, 4 no longer matching the rewritten fact); three of those were 21-22
+  words and were shortened to 19 by hand so that the merge accepts them.
+- Training-side review of the same 25 items: 239 of 2,050 training questions rewritten (specificity 173, consistency 36).
+- Multi-fact items: 24 extra training questions per item and language (34 items), reviewed (multi-1: 294 of 816 rewritten,
+  mostly answer leaks in yes/no questions).
+- build_corpus --extra-dir now also reads extra/multi (filters as for facts, group = multi item); check_extra too.
+- runs/data-full4: train 60,281 / val 1,264 / test 1,292 / final 1,224; extras kept 33,737 (dropped: similar to held-out 395,
+  drop list 205, leak 185, equal 28, duplicate 2). Held-out vs data-full3: +42 new (the 7 facts), 14 questions changed, 30
+  records with a changed gold answer (rewritten facts), nothing else. 3,694 held-out records are identical in both corpora:
+  that subset is the like-for-like comparison with the published numbers.
+
+exp (data-full3, brasa-4m, the x2 recipe): `x3-4m-cc` = `--kind-weights multi=2.2,oos=2.2,chitchat=2.0`: val 64.7 (x2: 66.3),
+test 63.7 (62.7); paired -1.6 [-3.7, +0.5] val, +1.0 [-1.1, +3.1] test, n.s.; small talk 40 -> 44 / 28 -> 32 on 50 questions
+each, out-of-scope down on val (84.2 -> 75.6). Not adopted.
+
+Running: `pre-12m-v3` (brasa-12m, 30,000 steps on data/cache/wiki3/prep-v3: the first 480 MB per language of the same two
+Wikipedia shards, 316M tokens, SAME tokenizer as pre-12m — a scratch script, since folded into `brasa.pretrain --tokenizer`; pre-12m saw 104M tokens), and the
+cross-fitted e5 teacher (scripts/teacher.py --folds 4) for distillation, then x4-4m-kw (baseline on data-full4) and
+x4-4m-dist. Implemented meanwhile, behind flags: distillation (src/brasa/distill.py, encoder.distillation_loss,
+`--distill-*`), the re-ranking head slices S1-S3 (of a plan kept outside this repository; S4-S8 in progress).
+
+E1 (re-ranking head, frozen-network probe): `python -m brasa.rerank --probe` on a copy of
+x2-12m-kw (runs/e1-12m-probe), 1,500 steps, then `--tune-rerank` (validation only) and val/test evaluation. Probe report on
+400 validation questions: gold among the head's 4 candidates 98.5%, retriever top-1 72.8%, HEAD top-1 14.5%. The tuning
+chose weight 0 (= today's decoding), so open_book_reranked equals open_book_ranked (val 70.8, test 67.4). A linear head on
+the pooled state of a network that never saw the "question <sep> fact" sequence cannot separate siblings: the plan's
+expected failure mode of the probe. The real test is joint training (E2: `x5-4m-rr`, `--rerank-weight 1.0`, queued after the
+distillation pair). Review of the three new features (kind weights, distillation, re-ranker): no blocking issues; four
+medium/low findings being fixed (tune-prior wiping decoding.rerank; head provenance; resume checks for distill/kind weights;
+KL averaged over one-candidate rows).
+
+Teacher `runs/teacher-full4` (scripts/teacher.py --folds 4; multilingual-e5-base fine-tuned 2 epochs on ~44.7k (question,
+fact) training pairs per fold; each training question scored by the fold that did NOT see it): reference R@1 on single+meta
+questions val 80.5 / test 80.2, R@4 98.0 / 96.5, R@8 99.4 / 98.9 (folds within ±1 point). Soft targets on the scored
+training rows at T=0.05: mean gold mass 0.711, gold first 88.3% (a non-cross-fitted teacher gives ~1.0 = one-hot). Up from
+71.5 R@1 for the e5 fine-tuned on data-full2 pairs (entry 22): the new data raises the reference too. Brasa x2-12m-kw is at
+72.8 retriever top-1 on val, so the teacher leaves ~8 points of R@1 and ~10 of R@4 to transfer.
+
+exp `x4-4m-kw` (the x2-4m-kw recipe on data-full4; the baseline for distillation and the re-ranker): site decoding val 67.3
+(x2-4m-kw on data-full3: 66.3), test 64.0 (62.7). Held-out sets differ slightly (data-full4: +42 questions, 14 changed), so
+this is indicative. The multi-fact extras work: multi val 29.4 -> 54.4, test 17.6 -> 44.1 (n=68 each); meta up (63.6 ->
+75.0 val); single flat (68.8 -> 68.2 val, 65.2 -> 64.8 test); refusal recall equal on val (84.2), precision 83.1 -> 78.4.
+Small talk 40 -> 34 val, 28 -> 36 test (n=50: noise).
+
+exp `x4-4m-dist` (x4-4m-kw + `--distill-from runs/teacher-full4 --distill-weight 1.0 --distill-k 8 --distill-teacher-temp
+0.05`; coverage 57,064 / 57,064 scored training questions): retrieval clearly better, answers only slightly.
+- gold@1 val 66.3 -> 69.3, test 63.4 -> 66.9; gold@4 92.1 -> 93.4, 89.8 -> 92.3; single-fact EM 68.2 -> 70.0 val, 64.8 ->
+  68.2 test; topic 93.5 -> 94.7 val.
+- But the fixed answers fall: refusal recall 84.2 -> 72.0 val (77.3 -> 75.4 test), small talk 34 -> 26 val, 36 -> 22 test;
+  em_fixed on val 64.4 -> 54.5 at every prior weight (the tuner leaves the fixed-answer prior at 0).
+- Overall site EM val 67.3 -> 67.5 (+0.2 [-2.1, +2.5]), test 64.0 -> 65.3 (+1.3 [-0.9, +3.6]): n.s.
+Reading: distillation moves the shared network toward the teacher's fact geometry and the reader declines/chit-chats less.
+Next: sweep the fixed-answer prior on validation for both runs (scripts/analysis/prior_sweep.py --fixed), since it is a
+decoding knob the tuner never sweeps.
+
+pre-12m-v3 done: 30,000 steps, 737M tokens seen (2.3 passes over 316M), val ppl 15.1 (pre-12m: 20.4 at 10k steps on the
+104M-token corpus; the validation texts differ but come from the same two shards). 4.7 h on a shared GPU.
+Started runs/x6.sh: `x6-12m-v3` (12m kw recipe on data-full4 from pre-12m-v3), then `x6-12m-v3-dist`.
+Fixed-answer prior sweep on validation (scripts/analysis/prior_sweep.py, CPU, prior weight as tuned): it trades refusal
+recall for fact answers and never touches small talk. x4-4m-dist: fixed 0 -> 67.5 (refR 72.0), 0.5 -> 67.6 (78.0), 1.0 ->
+67.2 (79.3), 1.5 -> 66.8 (85.4); x4-4m-kw: 0 / 0.5 / 1.0 -> 67.3 (refR 84.2 / 85.4 / 89.0), 1.5 -> 66.5. Not the fix for
+distillation's fixed-answer loss. Small-talk errors (val+test, n=100): x4-4m-kw 35 right, 26 refusals, the rest the wrong
+small-talk reply (mostly "identity"); x4-4m-dist 24 right, 28 refusals. No train/held-out overlap in small talk (897
+extra rows kept of 1,000).
+
+exp E2 `x5-4m-rr` (x4-4m-kw + `--rerank-weight 1.0`, joint re-ranking head): FAILS at 4m. Training-time validation: head
+top-1 41.8% vs retriever top-1 54.5% (candidates hold gold 89.3%), and the shared network got worse: dense R@1 60.6 ->
+53.1, closed-book EM 35.6 -> 16.6, val loss 0.053 -> 0.090 (x4-4m-kw -> x5-4m-rr). The re-ranking objective competes for
+the 4M parameters and loses on both ends. Not adopted; the site keeps open_book_ranked. (Training-time numbers of the
+distillation run for the same reason: dense R@1 60.6 -> 65.3, R@4 89.1 -> 91.6, but closed-book EM 35.6 -> 27.4.)
+Queued `x7-4m-d03` (distillation weight 0.3) to see whether a lighter teacher keeps the retrieval gain without the
+language-side loss.
+E2 evaluation (site decoding): x5-4m-rr val 60.7 / test 58.8 (x4-4m-kw 67.3 / 64.0); --tune-rerank chose head weight 0
+(reranked = ranked). Small talk 4 / 12 (n=50). Confirms: no joint re-ranker at 4m.
+
+exp `x6-12m-v3` (brasa-12m, x2-12m-kw recipe on data-full4, init from pre-12m-v3): site decoding val 71.9 (x2-12m-kw on
+data-full3: 70.8), test 69.0 (67.4). gold@1 70.7 / 67.3, gold@4 94.3 / 91.2; single 72.5 / 70.8 (x2: 72.7 / 69.7); multi
+63.2 / 44.1 (32.4 / 25.0); meta 81.8 / 68.2; small talk 44 / 32; refusal P/R val 89.6 / 84.2, test 85.6 / 86.4. Over
+x4-4m-kw (same data): +4.6 val, +5.0 test. The larger pretraining does not show a big single-fact jump on its own (data
+and init changed together; no 12m data-full4 run from pre-12m to separate them).
+Like-for-like (runs/scratch/like4like.py: held-out records with the same id, question and gold answer in both corpora):
+x2-12m-kw -> x6-12m-v3 on val 70.8 -> 72.3 (n=1,233), test 67.4 -> 69.2 (n=1,261), together +1.6 [-0.1, +3.2] (n=2,494).
+x6-12m-v3 training curve still rising at 6,000 steps (training-time val EM 53.1 -> 56.5 over the last 1,000 steps, val
+loss 0.046 -> 0.043; x2-12m-kw had flattened). Queued `x8-12m-v3-10k` (same, 10,000 steps) after x7.
+
+exp `x7-4m-d03` (distillation weight 0.3, else x4-4m-dist): val 67.5 (+0.2 [-2.0, +2.2] over x4-4m-kw), test 66.8 (+2.8
+[+0.7, +5.0], sign test p = 0.013). gold@1 68.5 / 67.5 (kw 66.3 / 63.4, dist-1.0 69.3 / 66.9); single 69.4 / 69.3 (kw 68.2 /
+64.8); refusal recall 76.8 val (kw 84.2), 80.9 test (78.2); small talk 36 / 26. Across both weights distillation lifts
+retrieval and single-fact answers on both splits (single +1.2..+1.8 val, +3.4..+4.5 test); the validation total stays flat
+because out-of-scope recall drops there (82 questions). Weight 0.3 keeps most of the retrieval gain at less cost.
+Memory: x6-12m-v3-dist holds ~31 GB of unified memory (the batch carries 8 teacher facts per question); with a 27 GB
+evaluation next to it the 48 GB machine swapped and the run stalled 55 min (steps 100-150). x8 now waits for it.
+
+exp `x6-12m-v3-dist` (x6-12m-v3 + distillation weight 1.0, k 8, teacher T 0.05): ADOPTED.
+- Site decoding val 71.9 -> 73.5 (+1.6 [-0.6, +3.8]), test 69.0 -> 72.0 (+2.9 [+0.9, +5.0], sign test p = 0.007).
+- gold@1 70.7 -> 74.3 val, 67.3 -> 71.2 test; gold@4 94.3 -> 94.7, 91.2 -> 93.3; single 72.5 -> 74.8, 70.8 -> 74.7.
+- Unlike at 4m, the fixed answers hold at 12m: refusal recall 84.2 -> 85.4 val, 86.4 -> 84.5 test; small talk 44 -> 42,
+  32 -> 34. Refusal precision 89.6 -> 82.3 val (more fact questions declined), multi 63.2 -> 60.3 val, meta 81.8 -> 77.3.
+- Like-for-like against the published model's run (x2-12m-kw): val 70.8 -> 73.6, test 67.4 -> 72.2, together +3.8
+  [+2.1, +5.5] (n=2,494).
+- Training curve: training-time val EM 51.5 -> 53.0 over the last 1,000 steps, closed-book still rising, dense R@1 flat
+  at ~0.71. Started `x8-12m-v3-dist-10k` (same, 10,000 steps); the release goes to whichever is better on validation.
+Trial release of x6-12m-v3-dist (CPU, no final slice) into runs/rc-12m-v3-dist to check export, parity and the model card
+with the distillation fields.
+Trial release done (release.sh, CPU, exit 0): float16 answers identical to float32 17,884 / 17,892, int8 17,707 / 17,892;
+int8 site decoding test 72.0 (float32 72.0); JS/WASM parity OK on all four kernels, 200 / 200 identical answers and
+retrieved facts between the engine and PyTorch; bench (GPU busy with x8) 100 tok/s JS, 919 tok/s WASM SIMD. The card
+renders the distillation note; added a sentence to the pretraining note ("one outside model was used, during training only
+and never shipped") and a `knowledge-distillation` tag on the Hugging Face front matter (tests: test_model_card,
+test_publish_hf).
+
+## Entry 26 — 2026-11-26 — x8-12m-v3-dist-10k chosen; owner decisions; the final release
+
+exp `x8-12m-v3-dist-10k` (x6-12m-v3-dist trained for 10,000 steps instead of 6,000; prior weight chosen on val: 32):
+- Site decoding val 73.5 -> 75.2 (+1.7 [-0.2, +3.4], sign test p = 0.076), test 72.0 -> 71.7 (-0.2 [-2.0, +1.5]).
+- gold@1 74.3 -> 74.7 val, 71.2 -> 71.7 test; single 74.8 -> 77.2 val, 74.7 -> 74.2 test; multi test 44.1 -> 50.0.
+- Refusal P/R val 82.3/85.4 -> 84.6/80.5, test 83.0/84.5 -> 86.5/81.8 (fewer refusals, more of them right).
+- Training-time val EM 53.0 (6k) -> 57.4 (10k); dense R@1 0.727.
+Decision by the rule fixed in advance (better on validation): x8-12m-v3-dist-10k is the release. Test does not separate the
+two; the validation gain includes a prior weight tuned on validation (both runs had theirs tuned the same way).
+Owner decisions (2026-11-26): ship the distilled model (disclosed); publish the 2026-11-17 knowledge-base edits as they are.
+Review of the uncommitted ml code (independent reviewer): nothing blocking; the four earlier findings fixed (one partly).
+Fixed now: the card no longer says a re-ranking head is exported when no decoding setting uses it (`shipped` in
+training.rerank); the teacher's Hub revision is recorded (teacher.py read it from the config only; now also from the
+snapshot folder; for runs/teacher-full4 it was filled in afterwards from the only cached snapshot, d1287505, with a note);
+ml/graphify-out/ ignored. Release: `runs/q2.sh relfinal x8-12m-v3-dist-10k runs/final-12m-v3 x2-12m-kw` (gate: val 75.2
+against 70.8, so the final slice is read, once).
+Release done (release.sh exit 0, 16:42-17:44, GPU): runs/final-12m-v3.
+- Site decoding (open_book_ranked), int8 weights, what the browser runs: val 75.2, test 71.7, **final 73.9** (F1 81.3;
+  float32 final 73.9). Final slice: gold@1 78.5, gold@4 96.1, refusal P/R 85.6/80.9, unsupported numbers 0,
+  single 74.8 (first hit 78.3), meta 86.4, small talk 30 (n=50), en 74.4 / pt 73.5.
+- Like-for-like against the published release (runs/final-12m-v2, float32 predictions, records identical in both corpora):
+  val 70.8 -> 75.3 (+4.5 [+2.1, +6.9]), test 67.4 -> 72.0 (+4.6 [+2.1, +7.1]), final 70.2 -> 74.1 (+3.9 [+1.6, +6.2]),
+  all +4.4 [+2.9, +5.7] (n=3,694). The final slice of each release was read once, by its own release.
+- Quantisation: float16 answers identical to float32 26,446 / 26,460, int8 26,228 / 26,460; int8 relative weight RMSE
+  0.0076, max logit drift 0.158, greedy identical 8/8. JS/WASM parity OK; engine vs PyTorch 200 / 200 identical answers and
+  retrieved facts (int8, test). Bench (Node 24): 106.8 tok/s JS, 1,162.8 tok/s WASM SIMD (TTFT 11 ms).
+- Export: model.i8.bin 12.4 MB (11.3 MB brotli), retrieval.json 10.6 MB (3.3 MB brotli).
+Correction (found while publishing, 2026-11-26): the 2026-11-17 session did publish x2-12m-kw. It uploaded it to
+Hugging Face (Yanzino6/brasa-12m, commit 7d5c573d, final 70.2 float32) and deployed the site to production with it
+(simmer-dev.vercel.app serves the runs/final-12m-v2 card, final 70.3 int8). "Not published elsewhere" in entry 25 is wrong;
+x2-12m-kw was never pushed to GitHub. The README now calls it an intermediate release that this one replaces.

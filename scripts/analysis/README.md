@@ -14,5 +14,7 @@ by their working path `runs/scratch/<name>.py`: these are the same files.
 | `prior_sweep.py` | the ranking prior and the fixed-answer prior, per weight | 13, 15, 16 |
 | `kb_size.py` | all facts against the important facts only, on the same questions | 14 |
 | `dense_expand.py` | fact vectors moved towards their training questions | 14 |
+| `paired.py` | paired bootstrap interval and sign test of two runs on the same held-out questions | 19, 22-26 |
+| `like4like.py` | two runs on different corpus builds, compared on the held-out records identical in both | 25, 26 |
 
 Run them from `ml/`, for example `uv run python scripts/analysis/novelty.py runs/<run>/predictions.jsonl --mode open_book_ranked`.
